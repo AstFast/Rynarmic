@@ -1,4 +1,4 @@
-//! Triage aid: find the first diverging instruction in a failing differential case.
+//! Diagnostic aid: find the first diverging instruction in a failing differential case.
 //!
 //! Usage: `cargo run --release --example dump_ir_diff`
 #![allow(dead_code, unused_variables, unused_mut, clippy::collapsible_if)]

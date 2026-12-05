@@ -11,7 +11,7 @@
 //! 2. Replace undefined encodings in random programs with harmless instructions;
 //!    decoding is the decoder's concern, not the backend's.
 
-use rynarmic::{Cpsr, Cpu, IrOp, Memory, memory::SimpleMemory};
+use rynarmic::{Cpsr, Cpu, ExceptionKind, IrOp, Memory, memory::SimpleMemory};
 
 const CODE: u32 = 0x1000;
 const DATA: u32 = 0x2000;
@@ -320,6 +320,71 @@ fn check_memory_instruction(instruction: u32, setup: impl Fn(&mut Cpu<SimpleMemo
 }
 
 #[test]
+fn alu_register_operand_variants_match() {
+    // `ALU_REG_REG` in the AArch64 backend turns `dst = a <op> b` into one host instruction whenever
+    // all three are `r0..r3` (the cached set). Every shape below is a different corner of that
+    // match: destination equal to an operand or to neither, `S` set (so the flags come from the
+    // host instruction instead of `logical_flags`), the test forms (no destination), and operands
+    // outside `r0..r3` (which must fall back to the generic path and still agree).
+    let run = |instruction: u32, jit: bool| {
+        let mut memory = SimpleMemory::new(0, 0x8000);
+        // `bne .+0` keeps the flags live so dead-flag elimination cannot hide a wrong `S` encoding.
+        memory.write_words(CODE, &[instruction, 0x1A00_0000, 0xEAFF_FFFE]);
+        let mut cpu = Cpu::new(memory);
+        cpu.state.set_pc(CODE);
+        cpu.state.set_reg(0, 0x1111_1111);
+        cpu.state.set_reg(1, 0x2222_2222);
+        cpu.state.set_reg(2, 0x8000_0001);
+        cpu.state.set_reg(3, 0x0000_000F);
+        cpu.state.set_reg(5, 0x3333_3333);
+        cpu.state.set_reg(6, 0xFFFF_0000);
+        cpu.state.cpsr = Cpsr::from_bits(0xF000_0000); // N=Z=C=V=1, as good a starting point as any
+        cpu.set_jit_enabled(jit);
+        if jit {
+            cpu.run_cached(1).unwrap();
+            assert!(
+                cpu.compiled_block_count() > 0,
+                "instruction {instruction:#010X} should be JIT compiled"
+            );
+        } else {
+            cpu.run(1).unwrap();
+        }
+        // `r15` is excluded: the interpreter runs one instruction while the block runs the whole
+        // `instruction` + `bne` pair, so the two paths legitimately stop at different PCs.
+        (cpu.state.r[..15].to_vec(), cpu.state.cpsr.bits())
+    };
+
+    for instruction in [
+        0xE082_1003, // add  r1, r2, r3        (dst is neither operand)
+        0xE092_1003, // adds r1, r2, r3
+        0xE042_1003, // sub  r1, r2, r3
+        0xE052_1003, // subs r1, r2, r3
+        0xE002_1003, // and  r1, r2, r3
+        0xE012_1003, // ands r1, r2, r3
+        0xE182_1003, // orr  r1, r2, r3
+        0xE022_1003, // eor  r1, r2, r3
+        0xE1C2_1003, // bic  r1, r2, r3
+        0xE082_3002, // add  r3, r2, r2        (both operands the same cached register)
+        0xE082_2002, // add  r2, r2, r2        (destination is both operands)
+        0xE083_2002, // add  r2, r3, r2        (destination is the second operand)
+        0xE082_1005, // add  r1, r2, r5        (operand outside the cache)
+        0xE085_1006, // add  r1, r5, r6        (both operands outside the cache)
+        0xE090_0001, // adds r0, r0, r1
+        0xE150_0003, // cmp  r0, r3            (test form, `S` forced)
+        0xE170_0003, // cmn  r0, r3
+        0xE110_0006, // tst  r0, r6
+        0xE130_0002, // teq  r0, r2
+    ] {
+        let reference = run(instruction, false);
+        let jitted = run(instruction, true);
+        assert_eq!(
+            reference, jitted,
+            "ALU instruction {instruction:#010X}: JIT and interpreter disagree"
+        );
+    }
+}
+
+#[test]
 fn load_store_variants_match() {
     for instruction in [
         0xE591_0000, // ldr   r0, [r1]
@@ -483,6 +548,49 @@ fn arithmetic_carry_and_overflow_match() {
 }
 
 #[test]
+fn compact_flag_descriptors_preserve_carry_and_overflow() {
+    use rynarmic::backend::X64Options;
+
+    for instruction in [0xE051_0002, 0xE091_0002] {
+        for (a, b) in [
+            (0u32, 1u32),
+            (1, 1),
+            (0x8000_0000, 1),
+            (0x7FFF_FFFF, 0xFFFF_FFFF),
+            (0xFFFF_FFFF, 0xFFFF_FFFF),
+        ] {
+            for budget in 1..=4 {
+                let program = [instruction, 0xEA00_0000, 0xEF00_0000];
+                let mut reference = new_cpu(&program);
+                reference.state.set_reg(1, a);
+                reference.state.set_reg(2, b);
+                let expected = reference.run_cached_counted(budget);
+
+                for compact in [false, true] {
+                    let mut jit = new_cpu(&program);
+                    jit.set_x64_options(X64Options {
+                        compact_flag_descriptors: compact,
+                        ..X64Options::default()
+                    });
+                    jit.state.set_reg(1, a);
+                    jit.state.set_reg(2, b);
+                    let actual = jit.run_cached_counted(budget);
+                    assert_eq!(
+                        actual.0, expected.0,
+                        "instruction={instruction:#X}, a={a}, b={b}, budget={budget}, compact={compact}"
+                    );
+                    assert_eq!(
+                        digest(&jit),
+                        digest(&reference),
+                        "instruction={instruction:#X}, a={a}, b={b}, budget={budget}, compact={compact}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn shifted_operand_carry_matches() {
     for amount in [0u32, 1, 5, 31] {
         for shift_type in 0..4u32 {
@@ -590,6 +698,938 @@ fn branch_and_exchange_match() {
         cpu.state.set_reg(14, 0x1011);
         cpu.state.cpsr.set_t(false);
     });
+}
+
+#[test]
+fn exchange_cache_distinguishes_arm_and_thumb_at_the_same_pc() {
+    const TARGET: u32 = CODE + 0x100;
+    let mut program = vec![0; 65];
+    program[0] = 0xE12F_FF10; // bx r0
+    program[64] = 0xE290_0001; // adds r0, r0, #1
+    program.push(0xEF00_0000); // swi #0, reached only in ARM state
+
+    let mut cpu = new_cpu(&program);
+    cpu.state.set_reg(0, TARGET);
+    let (_, first) = cpu.run_cached_counted(100);
+    assert!(matches!(first, Err(ExceptionKind::SoftwareInterrupt(0))));
+    assert_eq!(cpu.state.r[0], TARGET + 1);
+    assert!(
+        cpu.compiled_block_count() >= 2,
+        "the exchange and ARM target must be compiled"
+    );
+
+    cpu.state.pending_exception = 0;
+    cpu.state.set_pc(CODE);
+    let (_, second) = cpu.run_cached_counted(100);
+    assert!(
+        !matches!(second, Err(ExceptionKind::SoftwareInterrupt(0))),
+        "the cached ARM body must not run after BX selects Thumb at the same PC"
+    );
+    assert!(cpu.state.thumb(), "BX must still select Thumb");
+}
+
+#[test]
+fn native_x64_div_replaces_nonzero_calls_and_falls_back_on_zero() {
+    use rynarmic::backend::X64Options;
+
+    const HELPER: u32 = CODE + 0x100;
+    let mut program = vec![0; 67];
+    program[0] = 0xEB00_003E; // bl __aeabi_uidiv stand-in
+    program[1] = 0xEF00_0000; // swi #0
+    program[64] = 0xE1A0_3001; // mov r3, r1
+    program[65] = 0xE3A0_0077; // mov r0, #0x77
+    program[66] = 0xE12F_FF1E; // bx lr
+
+    for (dividend, divisor) in [
+        (0, 0),
+        (0xFFFF_FFFF, 0),
+        (0, 1),
+        (0xFFFF_FFFF, 1),
+        (7, 2),
+        (7, 3),
+        (0x8000_0000, 3),
+        (0xFFFF_FFFF, 0xFFFF_FFFF),
+    ] {
+        let mut cpu = new_cpu(&program);
+        cpu.state.set_reg(0, dividend);
+        cpu.state.set_reg(1, divisor);
+        cpu.state.set_reg(3, 0x1357_9BDF);
+        let cpsr = cpu.state.cpsr.bits();
+        cpu.set_x64_options(X64Options {
+            native_x64_div: true,
+            x64_div_helper: HELPER,
+            x64_div_charge: 7,
+            ..X64Options::default()
+        });
+        let (executed, result) = cpu.run_cached_counted(1_000);
+        assert!(matches!(result, Err(ExceptionKind::SoftwareInterrupt(0))));
+        assert_eq!(cpu.state.r[14], CODE + 4);
+        assert_eq!(cpu.state.cpsr.bits(), cpsr);
+        assert_eq!(cpu.state.r[1], divisor);
+        if divisor == 0 {
+            assert_eq!(cpu.state.r[0], 0x77);
+            assert_eq!(cpu.state.r[3], divisor);
+            assert_eq!(executed, 5);
+        } else {
+            let expected = dividend
+                .checked_div(divisor)
+                .expect("this arm only runs with a non-zero divisor");
+            assert_eq!(cpu.state.r[0], expected);
+            assert_eq!(cpu.state.r[3], 0x1357_9BDF);
+            assert_eq!(executed, 9);
+        }
+    }
+}
+
+#[test]
+fn native_x64_div_does_not_treat_a_static_tail_call_as_bl() {
+    use rynarmic::backend::X64Options;
+
+    const HELPER: u32 = CODE + 0x100;
+    let mut program = vec![0; 67];
+    program[0] = 0xEA00_003E; // b helper, with no LR write
+    program[1] = 0xEF00_0000; // swi #0
+    program[64] = 0xE1A0_3001; // mov r3, r1
+    program[65] = 0xE3A0_0077; // mov r0, #0x77
+    program[66] = 0xE12F_FF1E; // bx lr
+
+    let mut cpu = new_cpu(&program);
+    cpu.state.set_reg(0, 7);
+    cpu.state.set_reg(1, 3);
+    cpu.state.set_reg(14, CODE + 4);
+    cpu.set_x64_options(X64Options {
+        native_x64_div: true,
+        x64_div_helper: HELPER,
+        x64_div_charge: 7,
+        ..X64Options::default()
+    });
+    let (_, result) = cpu.run_cached_counted(100);
+    assert!(matches!(result, Err(ExceptionKind::SoftwareInterrupt(0))));
+    assert_eq!(
+        cpu.state.r[0], 0x77,
+        "a tail call must enter the guest helper"
+    );
+}
+
+#[test]
+fn fused_native_div_preserves_partial_budget_handoffs() {
+    use rynarmic::backend::X64Options;
+
+    const HELPER: u32 = CODE + 0x40;
+    let mut program = vec![0; 20];
+    program[0] = 0xE381_1001; // orr r1, r1, #1
+    program[1] = 0xEB00_000D; // bl helper
+    program[2] = 0xE254_4001; // subs r4, r4, #1
+    program[3] = 0x1AFF_FFFB; // bne CODE
+    program[4] = 0xEF00_0000; // swi #0
+    program[16] = 0xE3A0_0077; // mov r0, #0x77
+    program[17] = 0xE12F_FF1E; // bx lr
+
+    for orr in [0, 1] {
+        program[0] = 0xE381_1000 | orr;
+        for budget in 1..=40 {
+            let mut reference = new_cpu(&program);
+            reference.state.set_reg(0, 100);
+            reference.state.set_reg(4, 3);
+            reference.set_x64_options(X64Options {
+                native_x64_div: true,
+                x64_div_helper: HELPER,
+                x64_div_charge: 7,
+                ..X64Options::default()
+            });
+            let expected = reference.run_cached_counted(budget);
+
+            let mut fused = new_cpu(&program);
+            fused.state.set_reg(0, 100);
+            fused.state.set_reg(4, 3);
+            fused.set_x64_options(X64Options {
+                native_x64_div: true,
+                x64_div_helper: HELPER,
+                x64_div_charge: 7,
+                fuse_native_div_returns: true,
+                fuse_hot_backedges: true,
+                compact_flag_descriptors: true,
+                ..X64Options::default()
+            });
+            let actual = fused.run_cached_counted(budget);
+
+            assert_eq!(actual.0, expected.0, "budget {budget}");
+            assert_eq!(fused.state.r, reference.state.r, "budget {budget}");
+            assert_eq!(fused.state.pc(), reference.state.pc(), "budget {budget}");
+            assert_eq!(
+                fused.state.cpsr.bits(),
+                reference.state.cpsr.bits(),
+                "budget {budget}"
+            );
+            assert_eq!(
+                std::mem::discriminant(&actual.1),
+                std::mem::discriminant(&expected.1),
+                "budget {budget}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fused_call_return_preserves_partial_budget_handoffs() {
+    assert_fused_call_budget_handoffs(0x1AFF_FFFC);
+}
+
+#[test]
+fn unrolled_fused_call_return_preserves_partial_budget_handoffs() {
+    assert_fused_call_budget_handoffs(0x1AFF_FFFC);
+}
+
+#[test]
+fn fused_unconditional_call_return_preserves_partial_budget_handoffs() {
+    assert_fused_call_budget_handoffs(0xEAFF_FFFC);
+}
+
+fn assert_fused_call_budget_handoffs(backedge: u32) {
+    use rynarmic::backend::X64Options;
+
+    let mut program = vec![0; 20];
+    program[0] = 0xEB00_000E; // bl CODE + 0x40
+    program[1] = 0xE250_0001; // subs r0, r0, #1
+    program[2] = backedge;
+    program[3] = 0xEF00_0000; // swi #0
+    program[16] = 0xE1A0_0000; // mov r0, r0
+    program[17] = 0xE12F_FF1E; // bx lr
+
+    for budget in 1..=24 {
+        let mut reference = new_cpu(&program);
+        reference.state.set_reg(0, 3);
+        let reference_result = reference.run_cached_counted(budget);
+
+        let mut fused = new_cpu(&program);
+        fused.set_x64_options(X64Options {
+            native_x64_div: true,
+            x64_div_helper: CODE + 0x100,
+            x64_div_charge: 7,
+            fuse_call_returns: true,
+            fuse_native_div_returns: true,
+            fuse_hot_backedges: true,
+            compact_flag_descriptors: true,
+            unroll_fused_call_selfloops: true,
+            ..X64Options::default()
+        });
+        fused.state.set_reg(0, 3);
+        let fused_result = fused.run_cached_counted(budget);
+
+        assert_eq!(
+            fused_result.0,
+            reference_result.0,
+            "budget {budget}, fused_pc={:#x}, reference_pc={:#x}, fused_budget={}, reference_budget={}",
+            fused.state.pc(),
+            reference.state.pc(),
+            fused.state.jit_budget,
+            reference.state.jit_budget
+        );
+        assert_eq!(
+            fused.state.r,
+            reference.state.r,
+            "budget {budget}, fused_pc={:#x}, reference_pc={:#x}",
+            fused.state.pc(),
+            reference.state.pc()
+        );
+        assert_eq!(fused.state.pc(), reference.state.pc(), "budget {budget}");
+        assert_eq!(
+            fused.state.cpsr.bits(),
+            reference.state.cpsr.bits(),
+            "budget {budget}"
+        );
+        assert_eq!(
+            std::mem::discriminant(&fused_result.1),
+            std::mem::discriminant(&reference_result.1),
+            "budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn fused_call_return_follows_the_conditional_fallthrough_backedge() {
+    use rynarmic::backend::X64Options;
+
+    let mut program = vec![0; 20];
+    program[0] = 0xEB00_000E; // bl CODE + 0x40
+    program[1] = 0xE250_0001; // subs r0, r0, #1
+    program[2] = 0x0A00_0004; // beq exit
+    program[3] = 0xEAFF_FFFB; // b CODE
+    program[8] = 0xEF00_0000; // swi #0
+    program[16] = 0xE1A0_0000; // mov r0, r0
+    program[17] = 0xE12F_FF1E; // bx lr
+
+    for budget in 1..=40 {
+        let mut reference = new_cpu(&program);
+        reference.state.set_reg(0, 3);
+        let expected = reference.run_cached_counted(budget);
+
+        let mut fused = new_cpu(&program);
+        fused.set_x64_options(X64Options {
+            fuse_call_returns: true,
+            fuse_hot_backedges: true,
+            compact_flag_descriptors: true,
+            unroll_fused_call_selfloops: true,
+            ..X64Options::default()
+        });
+        fused.state.set_reg(0, 3);
+        let actual = fused.run_cached_counted(budget);
+
+        assert_eq!(
+            actual.0,
+            expected.0,
+            "budget {budget}, actual_pc={:#x}, expected_pc={:#x}, actual_r0={}, expected_r0={}",
+            fused.state.pc(),
+            reference.state.pc(),
+            fused.state.r[0],
+            reference.state.r[0]
+        );
+        assert_eq!(fused.state.r, reference.state.r, "budget {budget}");
+        assert_eq!(fused.state.pc(), reference.state.pc(), "budget {budget}");
+        assert_eq!(
+            fused.state.cpsr.bits(),
+            reference.state.cpsr.bits(),
+            "budget {budget}"
+        );
+        assert_eq!(
+            std::mem::discriminant(&actual.1),
+            std::mem::discriminant(&expected.1),
+            "budget {budget}"
+        );
+    }
+}
+
+fn dispatch_program() -> Vec<u32> {
+    let mut program = vec![0; 48];
+    program[0] = 0xE202_3007; // and r3, r2, #7
+    program[1] = 0xE353_0003; // cmp r3, #3
+    program[2] = 0xE284_4001; // add r4, r4, #1
+    program[3] = 0x0A00_001B; // beq case3
+    program[4] = 0xE312_0004; // tst r2, #4
+    program[5] = 0x0A00_0009; // beq low
+    program[6] = 0xE353_0005; // cmp r3, #5
+    program[7] = 0x0A00_001B; // beq case5
+    program[8] = 0xE353_0006; // cmp r3, #6
+    program[9] = 0x0A00_001D; // beq case6
+    program[10] = 0xE353_0004; // cmp r3, #4
+    program[11] = 0x1A00_001F; // bne default
+    program[16] = 0xE312_0001; // tst r2, #1
+    program[17] = 0x1A00_0005; // bne case1
+    program[18] = 0xE353_0002; // cmp r3, #2
+    program[19] = 0x0A00_0007; // beq case2
+    for (index, value) in [
+        (12, 5),
+        (20, 1),
+        (24, 2),
+        (28, 3),
+        (32, 4),
+        (36, 6),
+        (40, 7),
+        (44, 8),
+    ] {
+        program[index] = 0xE280_0000 | value;
+        program[index + 1] = 0xE12F_FF1E;
+    }
+    program
+}
+
+#[test]
+fn jump_through_preserves_registers_flags_memory_and_budget_boundaries() {
+    use rynarmic::backend::X64Options;
+
+    let program = [
+        0xE281_1001, // add r1, r1, #1
+        0xEA00_0000, // b successor
+        0xEF00_0000, // swi #0
+        0xE593_2000, // successor: ldr r2, [r3]
+        0xE282_2002, // add r2, r2, #2
+        0xE250_0001, // subs r0, r0, #1
+        0x1AFF_FFF8, // bne initial
+    ];
+    for rounds in [0, 1, 2, 7] {
+        for budget in 1..=48 {
+            let mut reference = new_cpu(&program);
+            reference.set_jit_enabled(false);
+            reference.state.set_reg(0, rounds);
+            reference.state.set_reg(1, 0x1234_5678);
+            reference.state.set_reg(3, DATA);
+            reference.memory.write_u32(DATA, 0x8765_4321);
+            let expected = reference.run_cached_counted(budget);
+
+            let mut baseline = new_cpu(&program);
+            baseline.state.set_reg(0, rounds);
+            baseline.state.set_reg(1, 0x1234_5678);
+            baseline.state.set_reg(3, DATA);
+            baseline.memory.write_u32(DATA, 0x8765_4321);
+            let unfused = baseline.run_cached_counted(budget);
+
+            let mut fused = new_cpu(&program);
+            fused.set_x64_options(X64Options {
+                x64_jump_through: true,
+                ..X64Options::default()
+            });
+            fused.state.set_reg(0, rounds);
+            fused.state.set_reg(1, 0x1234_5678);
+            fused.state.set_reg(3, DATA);
+            fused.memory.write_u32(DATA, 0x8765_4321);
+            let actual = fused.run_cached_counted(budget);
+
+            assert_eq!(actual.0, expected.0, "rounds {rounds}, budget {budget}");
+            assert_eq!(unfused.0, expected.0, "rounds {rounds}, budget {budget}");
+            assert_eq!(
+                fused.state.r, reference.state.r,
+                "rounds {rounds}, budget {budget}"
+            );
+            assert_eq!(
+                fused.state.pc(),
+                reference.state.pc(),
+                "rounds {rounds}, budget {budget}"
+            );
+            assert_eq!(
+                fused.state.cpsr.bits(),
+                reference.state.cpsr.bits(),
+                "rounds {rounds}, budget {budget}"
+            );
+            assert_eq!(
+                digest(&fused),
+                digest(&reference),
+                "rounds {rounds}, budget {budget}"
+            );
+            assert_eq!(
+                std::mem::discriminant(&actual.1),
+                std::mem::discriminant(&expected.1),
+                "rounds {rounds}, budget {budget}"
+            );
+        }
+    }
+
+    let mut baseline = new_cpu(&program);
+    baseline.state.set_reg(0, 1);
+    baseline.state.set_reg(3, DATA);
+    baseline.run_cached(100).unwrap();
+    let mut fused = new_cpu(&program);
+    fused.set_x64_options(X64Options {
+        x64_jump_through: true,
+        ..X64Options::default()
+    });
+    fused.state.set_reg(0, 1);
+    fused.state.set_reg(3, DATA);
+    fused.run_cached(100).unwrap();
+    assert_eq!(
+        fused.cached_block_count() + 1,
+        baseline.cached_block_count(),
+        "the initial block and its successor must share one cache entry"
+    );
+}
+
+#[test]
+fn shift_xor_leaf_preserves_registers_and_flags() {
+    use rynarmic::backend::X64Options;
+
+    const STOP: u32 = 0x1F00;
+    let program = [
+        0xE1A0_31A0, // lsr r3, r0, #3
+        0xE023_0080, // eor r0, r3, r0, lsl #1
+        0xE220_0C12, // eor r0, r0, #0x1200
+        0xE220_0034, // eor r0, r0, #0x34
+        0xE12F_FF1E, // bx lr
+    ];
+    for value in [0, 1, 0xFFFF_FFFF, 0x8000_0000, 0x1234_5678, 0xDEAD_BEEF] {
+        for flags in [0, 0xF000_0000, 0xA000_0000, 0x5000_0000] {
+            for budget in 1..=8 {
+                let mut reference = new_cpu(&program);
+                reference.set_jit_enabled(false);
+                reference.state.set_reg(0, value);
+                reference.state.set_reg(14, STOP);
+                reference.state.cpsr = Cpsr::from_bits(flags | 0x13);
+                reference.memory.write_u32(STOP, 0xEF00_0000);
+                let expected = reference.run_cached_counted(budget);
+
+                let mut jit = new_cpu(&program);
+                jit.set_x64_options(X64Options {
+                    x64_shift_xor_leaf: true,
+                    ..X64Options::default()
+                });
+                jit.state.set_reg(0, value);
+                jit.state.set_reg(14, STOP);
+                jit.state.cpsr = Cpsr::from_bits(flags | 0x13);
+                jit.memory.write_u32(STOP, 0xEF00_0000);
+                let actual = jit.run_cached_counted(budget);
+
+                assert_eq!(actual.0, expected.0, "value {value:#x}, budget {budget}");
+                assert_eq!(
+                    jit.state.r, reference.state.r,
+                    "value {value:#x}, budget {budget}"
+                );
+                assert_eq!(jit.state.pc(), reference.state.pc(), "budget {budget}");
+                assert_eq!(
+                    jit.state.cpsr.bits(),
+                    reference.state.cpsr.bits(),
+                    "value {value:#x}, budget {budget}"
+                );
+                assert!(jit.compiled_block_count() > 0);
+            }
+        }
+    }
+}
+
+fn call_loop_leaf_program() -> [u32; 13] {
+    [
+        0xE1A0_2002, // mov r2, #0
+        0xE080_0002, // add r0, r0, r2
+        0xE282_2001, // add r2, r2, #1
+        0xEB00_0003, // bl leaf
+        0xE154_0002, // cmp r4, r2
+        0x1AFF_FFFA, // bne loop
+        0xE12F_FF1E, // bx lr
+        0xEF00_0000, // swi #0
+        0xE1A0_31A0, // lsr r3, r0, #3
+        0xE023_0080, // eor r0, r3, r0, lsl #1
+        0xE220_0C12, // eor r0, r0, #0x1200
+        0xE220_0034, // eor r0, r0, #0x34
+        0xE12F_FF1E, // bx lr
+    ]
+}
+
+#[test]
+fn shift_xor_leaf_preserves_fused_unrolled_call_loop() {
+    use rynarmic::backend::X64Options;
+
+    const STOP: u32 = 0x1F00;
+    let program = call_loop_leaf_program();
+    let mut reference = new_cpu(&program);
+    reference.state.set_pc(CODE + 4);
+    reference.state.set_reg(2, 0);
+    reference.set_jit_enabled(false);
+    reference.state.set_reg(0, 0x1234_5678);
+    reference.state.set_reg(4, 1000);
+    reference.state.set_reg(14, STOP);
+    reference.memory.write_u32(STOP, 0xEF00_0000);
+    let expected = reference.run_cached_counted(20_000);
+
+    for (fuse, call_loop_leaf) in [(false, false), (true, false), (true, true)] {
+        let mut jit = new_cpu(&program);
+        jit.state.set_pc(CODE + 4);
+        jit.state.set_reg(2, 0);
+        jit.set_x64_options(X64Options {
+            fuse_call_returns: fuse,
+            fuse_hot_backedges: fuse,
+            compact_flag_descriptors: true,
+            unroll_fused_call_selfloops: fuse,
+            x64_shift_xor_leaf: true,
+            x64_call_loop_leaf: call_loop_leaf,
+            ..X64Options::default()
+        });
+        jit.state.set_reg(0, 0x1234_5678);
+        jit.state.set_reg(4, 1000);
+        jit.state.set_reg(14, STOP);
+        jit.memory.write_u32(STOP, 0xEF00_0000);
+        let actual = jit.run_cached_counted(20_000);
+
+        assert_eq!(actual.0, expected.0, "fuse {fuse}");
+        assert_eq!(jit.state.r, reference.state.r, "fuse {fuse}");
+        assert_eq!(jit.state.pc(), reference.state.pc(), "fuse {fuse}");
+        assert_eq!(
+            jit.state.cpsr.bits(),
+            reference.state.cpsr.bits(),
+            "fuse {fuse}"
+        );
+        assert!(jit.compiled_block_count() > 0);
+    }
+}
+
+#[test]
+fn call_loop_leaf_preserves_registers_flags_and_budget_boundaries() {
+    use rynarmic::backend::X64Options;
+
+    const STOP: u32 = 0x1F00;
+    let program = call_loop_leaf_program();
+    for rounds in [0, 1, 2, 3, 5, 6, 7, 8, 9, 15, 16, 17] {
+        for budget in 1..=200 {
+            let mut reference = new_cpu(&program);
+            reference.state.set_pc(CODE + 4);
+            reference.state.set_reg(2, 0);
+            reference.set_jit_enabled(false);
+            reference.state.set_reg(0, 0x1234_5678);
+            reference.state.set_reg(3, 0xA5A5_5A5A);
+            reference.state.set_reg(4, rounds);
+            reference.state.set_reg(5, 0xDEAD_BEEF);
+            reference.state.set_reg(14, STOP);
+            reference.memory.write_u32(STOP, 0xEF00_0000);
+            let expected = reference.run_cached_counted(budget);
+
+            for budget_limit in [false, true] {
+                for unroll in [false, true] {
+                    let mut jit = new_cpu(&program);
+                    jit.state.set_pc(CODE + 4);
+                    jit.state.set_reg(2, 0);
+                    jit.set_x64_options(X64Options {
+                        fuse_call_returns: true,
+                        fuse_hot_backedges: true,
+                        compact_flag_descriptors: true,
+                        unroll_fused_call_selfloops: unroll,
+                        x64_shift_xor_leaf: true,
+                        x64_call_loop_leaf: true,
+                        x64_call_loop_budget_limit: budget_limit,
+                        ..X64Options::default()
+                    });
+                    jit.state.set_reg(0, 0x1234_5678);
+                    jit.state.set_reg(3, 0xA5A5_5A5A);
+                    jit.state.set_reg(4, rounds);
+                    jit.state.set_reg(5, 0xDEAD_BEEF);
+                    jit.state.set_reg(14, STOP);
+                    jit.memory.write_u32(STOP, 0xEF00_0000);
+                    let actual = jit.run_cached_counted(budget);
+
+                    assert_eq!(
+                        actual.0,
+                        expected.0,
+                        "rounds {rounds}, budget {budget}, budget_limit {budget_limit}, unroll {unroll}; actual={actual:?}, actual_pc={:#x}, actual_r={:?}; expected={expected:?}, expected_pc={:#x}, expected_r={:?}",
+                        jit.state.pc(),
+                        jit.state.r,
+                        reference.state.pc(),
+                        reference.state.r
+                    );
+                    assert_eq!(
+                        jit.state.r,
+                        reference.state.r,
+                        "rounds {rounds}, budget {budget}, budget_limit {budget_limit}, unroll {unroll}, pc={:#x}",
+                        jit.state.pc()
+                    );
+                    assert_eq!(
+                        jit.state.pc(),
+                        reference.state.pc(),
+                        "rounds {rounds}, budget {budget}, budget_limit {budget_limit}, unroll {unroll}"
+                    );
+                    assert_eq!(
+                        jit.state.cpsr.bits(),
+                        reference.state.cpsr.bits(),
+                        "rounds {rounds}, budget {budget}, budget_limit {budget_limit}, unroll {unroll}"
+                    );
+                    assert_eq!(
+                        std::mem::discriminant(&actual.1),
+                        std::mem::discriminant(&expected.1),
+                        "rounds {rounds}, budget {budget}, budget_limit {budget_limit}, unroll {unroll}"
+                    );
+                    assert!(jit.compiled_block_count() > 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_loop_budget_limit_preserves_nonzero_index_and_u32_wrap() {
+    use rynarmic::backend::X64Options;
+
+    const STOP: u32 = 0x1F00;
+    let program = call_loop_leaf_program();
+    for (index, bound) in [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (7, 3),
+        (7, 100),
+        (0x7FFF_FFFF, 0x8000_0000),
+        (0x7FFF_FFFF, 0x8000_0010),
+        (0xFFFF_FFFE, 0xFFFF_FFFF),
+        (0xFFFF_FFFF, 0),
+        (0xFFFF_FFFF, 0xFFFF_FFFF),
+    ] {
+        for budget in [1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 200, 1000, 1_000_000] {
+            if budget == 1_000_000 && (bound <= index || bound - index > 200) {
+                continue;
+            }
+            let mut reference = new_cpu(&program);
+            reference.state.set_pc(CODE + 8);
+            reference.state.set_reg(2, index);
+            reference.set_jit_enabled(false);
+            reference.state.set_reg(0, 0x1234_5678);
+            reference.state.set_reg(3, 0xA5A5_5A5A);
+            reference.state.set_reg(4, bound);
+            reference.state.set_reg(5, 0xDEAD_BEEF);
+            reference.state.set_reg(14, STOP);
+            reference.memory.write_u32(STOP, 0xEF00_0000);
+            let expected = reference.run_cached_counted(budget);
+
+            let mut jit = new_cpu(&program);
+            jit.state.set_pc(CODE + 8);
+            jit.state.set_reg(2, index);
+            jit.set_x64_options(X64Options {
+                fuse_call_returns: true,
+                fuse_hot_backedges: true,
+                compact_flag_descriptors: true,
+                x64_shift_xor_leaf: true,
+                x64_call_loop_leaf: true,
+                x64_call_loop_budget_limit: true,
+                ..X64Options::default()
+            });
+            jit.state.set_reg(0, 0x1234_5678);
+            jit.state.set_reg(3, 0xA5A5_5A5A);
+            jit.state.set_reg(4, bound);
+            jit.state.set_reg(5, 0xDEAD_BEEF);
+            jit.state.set_reg(14, STOP);
+            jit.memory.write_u32(STOP, 0xEF00_0000);
+            let actual = jit.run_cached_counted(budget);
+
+            assert_eq!(
+                actual.0,
+                expected.0,
+                "index {index:#x}, bound {bound:#x}, budget {budget}; actual={actual:?}, actual_pc={:#x}, actual_r={:?}; expected={expected:?}, expected_pc={:#x}, expected_r={:?}",
+                jit.state.pc(),
+                jit.state.r,
+                reference.state.pc(),
+                reference.state.r
+            );
+            assert_eq!(
+                jit.state.r,
+                reference.state.r,
+                "index {index:#x}, bound {bound:#x}, budget {budget}, pc={:#x}",
+                jit.state.pc()
+            );
+            assert_eq!(
+                jit.state.pc(),
+                reference.state.pc(),
+                "index {index:#x}, bound {bound:#x}, budget {budget}"
+            );
+            assert_eq!(
+                jit.state.cpsr.bits(),
+                reference.state.cpsr.bits(),
+                "index {index:#x}, bound {bound:#x}, budget {budget}"
+            );
+            assert_eq!(
+                std::mem::discriminant(&actual.1),
+                std::mem::discriminant(&expected.1),
+                "index {index:#x}, bound {bound:#x}, budget {budget}"
+            );
+            assert!(jit.compiled_block_count() > 0);
+        }
+    }
+}
+
+#[test]
+fn dispatch_table_preserves_every_case_and_budget_boundary() {
+    use rynarmic::backend::X64Options;
+
+    const STOP: u32 = 0x1F00;
+    let program = dispatch_program();
+    for selector in [
+        0, 1, 2, 3, 4, 5, 6, 7, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    ] {
+        for budget in 1..=64 {
+            let mut reference = new_cpu(&program);
+            reference.set_jit_enabled(false);
+            reference.state.set_reg(0, 10);
+            reference.state.set_reg(2, selector);
+            reference.state.set_reg(4, 100);
+            reference.state.set_reg(14, STOP);
+            reference.memory.write_u32(STOP, 0xEF00_0000);
+            let expected = reference.run_cached_counted(budget);
+
+            for enabled in [false, true] {
+                let mut jit = new_cpu(&program);
+                jit.set_x64_options(X64Options {
+                    x64_dispatch_tables: enabled,
+                    ..X64Options::default()
+                });
+                jit.state.set_reg(0, 10);
+                jit.state.set_reg(2, selector);
+                jit.state.set_reg(4, 100);
+                jit.state.set_reg(14, STOP);
+                jit.memory.write_u32(STOP, 0xEF00_0000);
+                let actual = jit.run_cached_counted(budget);
+
+                assert_eq!(actual.0, expected.0, "selector {selector}, budget {budget}");
+                assert_eq!(
+                    jit.state.r, reference.state.r,
+                    "selector {selector}, budget {budget}"
+                );
+                assert_eq!(
+                    jit.state.pc(),
+                    reference.state.pc(),
+                    "selector {selector}, budget {budget}"
+                );
+                assert_eq!(
+                    jit.state.cpsr.bits(),
+                    reference.state.cpsr.bits(),
+                    "selector {selector}, budget {budget}, actual_pc={:#x}, expected_pc={:#x}, actual_r={:?}, expected_r={:?}",
+                    jit.state.pc(),
+                    reference.state.pc(),
+                    jit.state.r,
+                    reference.state.r
+                );
+                assert_eq!(
+                    std::mem::discriminant(&actual.1),
+                    std::mem::discriminant(&expected.1),
+                    "selector {selector}, budget {budget}"
+                );
+                assert!(jit.compiled_block_count() > 0);
+            }
+        }
+    }
+}
+
+fn fallthrough_program() -> Vec<u32> {
+    const PART_WORDS: usize = 8;
+    const STOP_INDEX: usize = 4 * PART_WORDS + 4;
+    let mut program = vec![0; STOP_INDEX + 4];
+    for part in 0..4 {
+        let i = part * PART_WORDS;
+        program[i] = 0xE281_1001; // adds r1, r1, #1
+        if part == 0 {
+            program[i + 1] = 0xE282_2001; // adds r2, r2, #1
+            program[i + 2] = 0xE282_2002; // adds r2, r2, #2
+        } else {
+            program[i + 1] = 0xE593_2000; // ldr r2, [r3]
+            program[i + 2] = 0xE583_1004; // str r1, [r3, #4]
+        }
+        program[i + 3] = 0xE283_3010; // add r3, r3, #16
+        program[i + 4] = 0xE350_0000; // cmp r0, #0
+        program[i + 5] = 0x0A00_0000 | ((STOP_INDEX - i - 7) as u32 & 0x00FF_FFFF); // beq stop
+        program[i + 6] = 0xE1A0_0000; // nop
+        program[i + 7] = 0xE1A0_0000; // nop
+    }
+    program[4 * PART_WORDS] = 0xEF00_0000; // swi #0
+    program[STOP_INDEX] = 0xEF00_0000;
+    program
+}
+
+fn assert_fallthrough_equal(program: &[u32], r0: u32, r3: u32, budget: u64, context: &str) {
+    use rynarmic::backend::X64Options;
+
+    let mut reference = new_cpu(program);
+    reference.state.set_reg(0, r0);
+    reference.state.set_reg(3, r3);
+    reference.state.set_reg(4, 0x8765_4321);
+    reference.state.cpsr = Cpsr::from_bits(reference.state.cpsr.bits() | Cpsr::Z | Cpsr::C);
+    let expected = reference.run_cached_counted(budget);
+
+    let mut fused = new_cpu(program);
+    fused.set_x64_options(X64Options {
+        fuse_fallthrough: true,
+        ..X64Options::default()
+    });
+    fused.state.set_reg(0, r0);
+    fused.state.set_reg(3, r3);
+    fused.state.set_reg(4, 0x8765_4321);
+    fused.state.cpsr = reference.state.cpsr;
+    let actual = fused.run_cached_counted(budget);
+
+    assert_eq!(
+        actual.0,
+        expected.0,
+        "{context}: executed count; actual={:?}, pc={:#x}; expected={:?}, pc={:#x}",
+        actual.1,
+        fused.state.pc(),
+        expected.1,
+        reference.state.pc()
+    );
+    assert_eq!(actual.1, expected.1, "{context}: result");
+    assert_eq!(fused.state.r, reference.state.r, "{context}: registers");
+    assert_eq!(fused.state.pc(), reference.state.pc(), "{context}: PC");
+    assert_eq!(
+        fused.state.cpsr.bits(),
+        reference.state.cpsr.bits(),
+        "{context}: CPSR"
+    );
+    assert_eq!(digest(&fused).2, digest(&reference).2, "{context}: memory");
+    assert!(
+        fused.compiled_block_count() > 0,
+        "{context}: no code compiled"
+    );
+}
+
+#[test]
+fn out_of_line_fallthrough_trace_compiles_its_memory_parts() {
+    use rynarmic::backend::X64Options;
+
+    let program = fallthrough_program();
+    let mut reference = new_cpu(&program);
+    reference.set_x64_options(X64Options {
+        fuse_fallthrough: true,
+        ..X64Options::default()
+    });
+    reference.state.set_reg(0, 1);
+    reference.state.set_reg(3, 0x2000);
+    let expected = reference.run_cached_counted(33);
+
+    let mut cpu = new_cpu(&program);
+    cpu.set_x64_options(X64Options {
+        fuse_fallthrough: true,
+        out_of_line_memory_slow: true,
+        ..X64Options::default()
+    });
+    cpu.state.set_reg(0, 1);
+    cpu.state.set_reg(3, 0x2000);
+
+    let actual = cpu.run_cached_counted(33);
+    assert_eq!(actual.0, expected.0);
+    assert_eq!(cpu.cached_block_count(), reference.cached_block_count());
+    assert_eq!(
+        cpu.compiled_block_count(),
+        reference.compiled_block_count(),
+        "the fused memory trace must compile instead of silently falling back"
+    );
+}
+
+#[test]
+fn fused_fallthrough_matches_default_at_every_part_boundary() {
+    let program = fallthrough_program();
+    // The four-part chain executes 4 * 8 + 1 instructions; r0 == 0 takes the first exit.
+    for r0 in [0, 1, 2] {
+        for budget in 1..=40 {
+            assert_fallthrough_equal(
+                &program,
+                r0,
+                0x2000,
+                budget,
+                &format!("r0={r0}, budget={budget}"),
+            );
+        }
+    }
+}
+
+/// The fusion has to actually merge the parts, not quietly fall back to compiling the head alone:
+/// a fallback still passes every semantic assertion above, so the block count is the witness.
+#[test]
+fn fallthrough_fusion_merges_parts_into_one_block() {
+    use rynarmic::backend::X64Options;
+
+    let program = fallthrough_program();
+    let run = |fuse: bool| {
+        let mut cpu = new_cpu(&program);
+        cpu.set_x64_options(X64Options {
+            fuse_fallthrough: fuse,
+            ..X64Options::default()
+        });
+        cpu.state.set_reg(0, 1);
+        cpu.state.set_reg(3, 0x2000);
+        let executed = cpu.run_cached_counted(33).0;
+        (
+            executed,
+            cpu.state.pc(),
+            cpu.cached_block_count(),
+            cpu.compiled_block_count(),
+        )
+    };
+    let (unfused_executed, unfused_pc, unfused_cached, unfused_compiled) = run(false);
+    let (fused_executed, fused_pc, fused_cached, fused_compiled) = run(true);
+
+    assert_eq!(
+        fused_executed, unfused_executed,
+        "executed instruction count"
+    );
+    assert_eq!(fused_pc, unfused_pc, "PC");
+    assert!(
+        fused_cached < unfused_cached,
+        "fused cache entries {fused_cached} should be fewer than the unfused {unfused_cached}"
+    );
+    assert!(
+        fused_compiled < unfused_compiled,
+        "fused compilations {fused_compiled} should be fewer than the unfused {unfused_compiled}"
+    );
 }
 
 #[test]
@@ -1359,4 +2399,51 @@ fn a_guard_before_a_later_cmp_uses_the_earlier_flags() {
         run(true),
         "an earlier guard must not read the later cmp's flags"
     );
+}
+
+/// `MSR` was the one operation the x64 backend compiled and the AArch64 one refused, so any block
+/// holding it dropped to the interpreter. The flags half of the write merges into the register that
+/// carries CPSR for the whole block, so a guard *inside* the block and a conditional in the *next*
+/// block both have to see the value the `MSR` wrote — and the merge must keep the bits the mask leaves
+/// alone, which is what the spsr half exercises through `MRS`.
+#[test]
+fn msr_writes_cpsr_and_spsr_flags() {
+    let program = [
+        0xE3A0_04F0, // mov   r0, #0xF000_0000
+        0xE128_F000, // msr   cpsr_f, r0        -> N=Z=C=V=1
+        0x03A0_3001, // moveq r3, #1
+        0x0328_F000, // msr   cpsr_f, #0        -> all flags clear
+        0x03A0_4001, // moveq r4, #1            (not taken)
+        0xE3A0_0102, // mov   r0, #0x8000_0000
+        0xE128_F000, // msr   cpsr_f, r0        -> N=1 only
+        0x43A0_5001, // movmi r5, #1
+        0xE168_F000, // msr   spsr_f, r0
+        0xE14F_6000, // mrs   r6, spsr
+        0xE12F_FF1E, // bx    lr
+    ];
+    for entry_flags in [0u32, 0xF000_0000, 0x8000_0000, 0x2000_0000] {
+        for initial_spsr in [0u32, 0x0000_0010, 0x0000_00DF] {
+            let run = |jit: bool| {
+                let mut cpu = new_cpu(&program);
+                cpu.state.cpsr = Cpsr::from_bits(cpu.state.cpsr.bits() | entry_flags);
+                cpu.state.spsr = Cpsr::from_bits(initial_spsr);
+                cpu.set_jit_enabled(jit);
+                if jit {
+                    cpu.run_cached(11).unwrap();
+                    assert!(
+                        cpu.compiled_block_count() > 0,
+                        "the block should be JIT compiled"
+                    );
+                } else {
+                    cpu.run(11).unwrap();
+                }
+                (digest(&cpu), cpu.state.spsr.bits())
+            };
+            assert_eq!(
+                run(false),
+                run(true),
+                "flags {entry_flags:#010X}, spsr {initial_spsr:#010X}"
+            );
+        }
+    }
 }

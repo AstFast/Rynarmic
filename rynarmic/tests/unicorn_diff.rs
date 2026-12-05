@@ -1,4 +1,4 @@
-//! D1: external differential testing against unicorn (QEMU-derived), an external reference for correctness.
+//! External differential testing against unicorn (QEMU-derived), an external reference for correctness.
 #![cfg(unicorn_ref)]
 //!
 //! All earlier correctness checks were **self-referential** (the JIT and the
@@ -7,7 +7,7 @@
 //! This test feeds the same random program to unicorn (QEMU's ARM core semantics)
 //! and compares r0-r12/r14, CPSR NZCV+Q and a digest of the data area.
 //!
-//! unicorn is an optional differential reference for comparison experiments: the
+//! unicorn is an optional external differential reference: the
 //! build script links it and enables this file (`unicorn_ref` cfg) only when
 //! `RYNARMIC_UNICORN` points at an unpacked package (see build.rs); otherwise the
 //! whole file compiles to nothing.
@@ -71,7 +71,7 @@ const CODE: u32 = 0x1000; // Address 0 is the ARM low vector page; unicorn appli
 const DATA_START: u32 = 0x2000;
 const MEMORY_SIZE: usize = 0x8000;
 const PROGRAM_LEN: usize = 120;
-/// 200 cases by default (24k instructions, about 3 s); `UC_CASES` overrides it (the D1 acceptance line uses 100k).
+/// 200 cases by default (24k instructions, about 3 s); `UC_CASES` overrides it (the main acceptance run uses 100k).
 fn cases() -> usize {
     std::env::var("UC_CASES")
         .ok()
@@ -146,7 +146,7 @@ mod ffi {
         ) -> c_int;
     }
 
-    /// Callback signature for UC_HOOK_CODE (used only for triage traces).
+    /// Callback signature for UC_HOOK_CODE (used only for diagnostic traces).
     pub type UcCodeHook = unsafe extern "C" fn(
         engine: *mut std::os::raw::c_void,
         address: u64,
@@ -155,7 +155,7 @@ mod ffi {
     );
 
     thread_local! {
-        /// Recent PC trace (for triage).
+        /// Recent PC trace (for diagnostic).
         pub static TRACE: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
@@ -701,7 +701,7 @@ fn unicorn_run(program: &[u32], seed: u64) -> UcRun {
 
 /// QADD family semantics probe: determine Rn/Rm direction and which operand is doubled (critical for QDSUB/QDADD).
 #[test]
-#[ignore = "triage tool"]
+#[ignore = "diagnostic tool"]
 fn probe_saturating() {
     // r1 = 0x40000000 (bits 3-0 candidate), r2 = 0xC0000000 (bits 19-16 candidate), r3 = 0
     for (name, word) in [
@@ -772,7 +772,7 @@ fn probe_saturating() {
 
 /// Minimal probe: under count=1 driving, does a conditionally skipped slot consume count?
 #[test]
-#[ignore = "triage tool"]
+#[ignore = "diagnostic tool"]
 fn probe_cond_skip() {
     // Z=1: movne is skipped. Drive 3 slots one at a time: if a skipped slot consumes
     // count then r1=3; otherwise unicorn stalls on movne and r1 is never set to 3.
@@ -807,7 +807,7 @@ fn probe_cond_skip() {
 
 /// Minimal probe: locate the real source of UC_ERR_MAP (the instruction itself or hook/mapping interaction).
 #[test]
-#[ignore = "triage tool"]
+#[ignore = "diagnostic tool"]
 fn probe_map_errors() {
     let cases: Vec<(&str, u32, u32)> = vec![
         (
@@ -883,7 +883,7 @@ fn probe_map_errors() {
 
 /// Per-instruction comparison: for mismatching cases, single-step both sides and report the first divergence.
 #[test]
-#[ignore = "triage tool"]
+#[ignore = "diagnostic tool"]
 fn first_divergence() {
     let limit = std::env::var("UC_DIVERGENCE_CASES")
         .ok()
@@ -1014,7 +1014,7 @@ fn first_divergence() {
 
 /// SMULxy semantics probe: compare unicorn behaviour / the ARM spec / our model for known operands.
 #[test]
-#[ignore = "triage tool"]
+#[ignore = "diagnostic tool"]
 fn probe_smul() {
     // rn = 0x12345678, rm = 0x9ABCDEF0
     // SMULxy: Rd = half(Rn,x) * half(Rm,y); half is a signed halfword (B=[15:0], T=[31:16])
@@ -1114,7 +1114,7 @@ fn probe_smul() {
 /// then the interpreter finishes" first differs from the pure-interpreter final state
 /// (select a single case with UC_CASES).
 #[test]
-#[ignore = "triage tool"]
+#[ignore = "diagnostic tool"]
 fn jit_bisect() {
     let case: u64 = std::env::var("UC_CASES")
         .expect("set UC_CASES=<case number>")
@@ -1196,7 +1196,7 @@ fn jit_bisect() {
 }
 
 // ---------------------------------------------------------------------------
-// D2: coverage statistics (instruction families actually executed x hit counts)
+// Coverage statistics (instruction families actually executed x hit counts)
 // ---------------------------------------------------------------------------
 
 /// Classify an instruction word into a readable family key (granularity: mnemonic + key variant bits).
@@ -1347,10 +1347,10 @@ unsafe extern "C" fn coverage_code_hook(
     EXECUTED.with(|e| *e.borrow_mut().entry(word).or_insert(0) += 1);
 }
 
-/// D2: long-run coverage statistics. `UC_COV_CASES` controls the case count (default 2000).
-/// Produces `docs/COVERAGE.md`: families actually executed x hit counts + blind spots never executed.
+/// Long-run coverage statistics. `UC_COV_CASES` controls the case count (default 2000).
+/// Reports executed instruction families and blind spots.
 #[test]
-#[ignore = "D2 long-run tool: produces docs/COVERAGE.md"]
+#[ignore = "long-run coverage report"]
 fn coverage_report() {
     let cov_cases = std::env::var("UC_COV_CASES")
         .ok()
@@ -1443,7 +1443,7 @@ fn coverage_report() {
     keys.dedup();
 
     let mut report = String::new();
-    report.push_str("# D2 Execution Coverage Report\n\n");
+    report.push_str("# Execution Coverage Report\n\n");
     report.push_str(&format!(
         "- Generation: {cov_cases} cases x {STEPS} instructions (seed base 0x5EED_0000); granularity in `tests/unicorn_diff.rs::classify`\n"
     ));
@@ -1477,8 +1477,8 @@ fn coverage_report() {
             report.push_str(&format!("- `{key}`\n"));
         }
     }
-    std::fs::create_dir_all("../docs").ok();
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/COVERAGE.md");
+    std::fs::create_dir_all("target").ok();
+    let path = "target/coverage-report.md";
     std::fs::write(path, &report).unwrap();
     println!(
         "coverage report written to {path} ({} families, {} blind spots)",
@@ -1487,11 +1487,10 @@ fn coverage_report() {
     );
 }
 
-/// Triage helper: dump 200 random programs in order (PROGRAM_LEN words each) so
-/// objdump can decode them offline and locate UNPREDICTABLE generator encodings.
+/// Diagnostic helper: dump random programs as raw instruction words for external decoding.
 #[test]
-#[ignore = "triage tool"]
-fn dump_programs_for_triage() {
+#[ignore = "diagnostic tool"]
+fn dump_programs_for_diagnostics() {
     let mut out = Vec::new();
     let cases = cases();
     for case in 0..cases {
@@ -1508,13 +1507,13 @@ fn dump_programs_for_triage() {
     println!("wrote {path} ({} bytes)", out.len());
 }
 
-/// D1 main test: compare random programs against unicorn (QEMU semantics).
+/// Main differential test: compare random programs against unicorn (QEMU semantics).
 /// Harness notes:
 /// - On the unicorn side UC_HOOK_MEM_UNMAPPED maps 4 KB zero pages on demand, and
 ///   the top page of the 4 GB space is pre-mapped (mapping it mid-run returns rc=0
 ///   but has no effect, as observed with a probe); our SparseMemory has the same semantics.
-/// - Every generator encoding was calibrated against an assembler and objdump
-///   (bit25 in the DP immediate base, SMULxy Rd in bits 19-16, x/y halfword bits 5/6).
+/// - Generator encodings follow the ARM architecture specification, including
+///   data-processing immediate fields and SMULxy halfword selectors.
 #[test]
 fn unicorn_agrees_with_rynarmic_on_random_programs() {
     let mut state_mismatches = 0usize;
@@ -1641,7 +1640,7 @@ fn memory_digest(cpu: &Cpu<SparseMemory>) -> u64 {
 /// address is the state bit; writing it to PC must **clear bit0 and set T from it**,
 /// otherwise subsequent fetches use the wrong instruction set state.
 #[test]
-#[ignore = "triage probe: record unicorn interworking semantics for PC writes"]
+#[ignore = "diagnostic probe: record unicorn interworking semantics for PC writes"]
 fn probe_pc_interwork() {
     // (name, instruction word, is Thumb, value loaded into PC, register holding that value)
     let cases: [(&str, u32, bool, u32, u8); 6] = [

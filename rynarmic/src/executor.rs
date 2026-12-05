@@ -596,7 +596,7 @@ fn signed_half(value: u32, high: bool) -> i32 {
     i32::from(half(value, high) as i16)
 }
 
-fn saturating_add(a: i32, b: i32) -> (i32, bool) {
+pub(crate) fn saturating_add(a: i32, b: i32) -> (i32, bool) {
     match a.checked_add(b) {
         Some(value) => (value, false),
         None => {
@@ -609,7 +609,7 @@ fn saturating_add(a: i32, b: i32) -> (i32, bool) {
     }
 }
 
-fn saturating_sub(a: i32, b: i32) -> (i32, bool) {
+pub(crate) fn saturating_sub(a: i32, b: i32) -> (i32, bool) {
     match a.checked_sub(b) {
         Some(value) => (value, false),
         None => {
@@ -626,7 +626,7 @@ fn saturating_sub(a: i32, b: i32) -> (i32, bool) {
     }
 }
 
-fn saturating_double(value: i32) -> (i32, bool) {
+pub(crate) fn saturating_double(value: i32) -> (i32, bool) {
     match value.checked_mul(2) {
         Some(doubled) => (doubled, false),
         None => {

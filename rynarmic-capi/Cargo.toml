@@ -1,0 +1,14 @@
+[package]
+name = "rynarmic-capi"
+description = "Platform-neutral C ABI for rynarmic (Windows DLL, wasm exports, JNI backend)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "rynarmic_capi"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+rynarmic = { path = "../rynarmic" }

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["rynarmic"]
+members = ["rynarmic", "rynarmic-capi", "rynarmic-jni"]
+# The platform gates (wasm32, aarch64-musl) build the default members only; the JNI bridge is
+# Android/JVM-specific and is checked explicitly on its own targets.
+default-members = ["rynarmic"]
 
 [workspace.package]
 version = "0.1.0"

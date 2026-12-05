@@ -2,18 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, private/main, public/main]
   pull_request:
 
 jobs:
-  test:
-    name: test (${{ matrix.os }})
+  host:
+    name: host (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-
     steps:
       - uses: actions/checkout@v4
 
@@ -26,10 +25,96 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Formatting
-        run: cargo fmt --all --check
+        run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --all
+        run: cargo test --workspace
+
+      - name: JNI smoke (JVM)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release -p rynarmic-jni
+          mkdir -p target/java
+          javac -d target/java rynarmic-jni/android/com/rynarmic/*.java
+          java -Djava.library.path=target/release -cp target/java com.rynarmic.Smoke
+
+  aarch64:
+    name: aarch64 (qemu-user)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl, aarch64-linux-android
+
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # The host build never compiles backend/aarch64.rs; this is the only type gate for it.
+      - name: Type gate (AArch64 host backend)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: cargo test --release --lib --tests --target aarch64-unknown-linux-musl --no-run
+
+      # Android is a source-level gate only here; the JNI artifact needs an NDK and is built by
+      # the host integration, not by CI. `check` compiles the unix/Android branches of the arena,
+      # and the JNI bridge is checked separately because it is not a default member.
+      - name: Type gate (Android)
+        run: |
+          cargo check --target aarch64-linux-android
+          cargo check -p rynarmic-capi -p rynarmic-jni --target aarch64-linux-android
+
+      - name: C ABI tests under qemu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64-static
+        run: cargo test --release -p rynarmic-capi --target aarch64-unknown-linux-musl -- --test-threads=1
+
+      - name: Tests under qemu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64-static
+        run: cargo test --release --lib --tests --target aarch64-unknown-linux-musl -- --test-threads=1
+
+  wasm:
+    name: wasm32 + Node
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Type gate (wasm32)
+        run: cargo check --features wasm-backend --target wasm32-unknown-unknown
+
+      # wasmi is the Rust-side witness for the emitter; wasm_diff runs the emitted modules.
+      - name: Unified C ABI (wasm32)
+        run: |
+          cargo build --release -p rynarmic-capi --target wasm32-unknown-unknown
+          node tools/capi-smoke.mjs
+
+      - name: Emitter differential suites
+        run: cargo test --features wasm-backend --test wasm_smoke --test wasm_diff
+
+      # End-to-end: emit a module, then instantiate and run it in a real JS engine.
+      - name: Emit a kernel
+        run: cargo run --release --example wasm_export --features wasm-backend -- loop target/wasm-smoke
+
+      - name: Run it in Node
+        run: node tools/wasm-smoke.mjs target/wasm-smoke

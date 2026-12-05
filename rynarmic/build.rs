@@ -36,7 +36,7 @@ fn main() {
             );
             fs::write(
                 &dest,
-                "pub const AVAILABLE: bool = false;\npub const BASE: u32 = 0x1000;\npub const ENTRY: u32 = 0;\npub static BLOB: &[u8] = &[];\n",
+                "pub const AVAILABLE: bool = false;\npub const BASE: u32 = 0x1000;\npub const ENTRY: u32 = 0;\npub const DIV_HELPER: u32 = 0;\npub const KERNEL_ENTRIES: &[(&str, u32)] = &[];\npub static BLOB: &[u8] = &[];\n",
             )
             .expect("write the stub file");
         }
@@ -85,6 +85,8 @@ fn build(bin: &Path, out_dir: &Path) -> Option<String> {
             "-nostdlib",
             "-ffreestanding",
             "-fno-builtin",
+            // Keep switch targets statically enumerable by the wasm exporter.
+            "-fno-jump-tables",
             "-Wall",
             "-T",
             "link.ld",
@@ -107,15 +109,35 @@ fn build(bin: &Path, out_dir: &Path) -> Option<String> {
         .output()
         .ok()?;
     let symbols = String::from_utf8_lossy(&nm.stdout);
-    let entry = symbols.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let addr = fields.next()?;
-        let kind = fields.next()?;
-        let name = fields.next()?;
-        (name == "_start" && kind == "T")
-            .then(|| u32::from_str_radix(addr, 16).ok())
-            .flatten()
-    })?;
+    let symbol_addr = |wanted: &str| {
+        symbols.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let addr = fields.next()?;
+            let _kind = fields.next()?;
+            let name = fields.next()?;
+            (name == wanted)
+                .then(|| u32::from_str_radix(addr, 16).ok())
+                .flatten()
+        })
+    };
+    let entry = symbol_addr("_start")?;
+    let div_helper = symbol_addr("__aeabi_uidiv")?;
+    let kernels = [
+        ("div", "kern_div"),
+        ("copy", "kern_copy"),
+        ("call", "kern_call"),
+        ("mix", "kern_mix"),
+        ("state", "kern_state"),
+        ("recursive", "kern_recursive"),
+        ("stride", "kern_stride"),
+        ("combined", "kern_combined"),
+    ]
+    .into_iter()
+    .map(|(label, symbol)| {
+        let addr = symbol_addr(symbol)?;
+        Some((label, addr))
+    })
+    .collect::<Option<Vec<_>>>()?;
 
     let status = Command::new(tool(bin, "arm-none-eabi-objcopy"))
         .args(["-O", "binary"])
@@ -134,6 +156,12 @@ fn build(bin: &Path, out_dir: &Path) -> Option<String> {
     source.push_str("pub const AVAILABLE: bool = true;\n");
     source.push_str("pub const BASE: u32 = 0x1000;\n");
     source.push_str(&format!("pub const ENTRY: u32 = {entry:#X};\n"));
+    source.push_str(&format!("pub const DIV_HELPER: u32 = {div_helper:#X};\n"));
+    source.push_str("pub const KERNEL_ENTRIES: &[(&str, u32)] = &[\n");
+    for (label, addr) in kernels {
+        source.push_str(&format!("    (\"{label}\", {addr:#X}),\n"));
+    }
+    source.push_str("];\n");
     source.push_str("pub static BLOB: &[u8] = &[\n");
     for chunk in bytes.chunks(16) {
         source.push_str("    ");

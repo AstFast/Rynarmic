@@ -974,8 +974,10 @@ fn invalidation_does_not_leave_stale_link_targets() {
 #[test]
 fn linking_never_crosses_frame_layouts() {
     // 32 non-accessing instructions fill one block (the translation cap) and fall through to the next, which contains an LDR,
-    // so its frame carries `MEM` and a spill area. A link jump skips the target's prologue, so if this edge were backpatched
-    // the target's epilogue would pop under the wrong frame layout and rsp would run away.
+    // so on x64 its frame carries `MEM` and a spill area. A link jump skips the target's prologue, so if this edge were
+    // backpatched there the target's epilogue would pop under the wrong frame layout and rsp would run away. AArch64 builds
+    // the same 112-byte frame for every block, so there the edge is expected to link (asserted below) and the same state
+    // comparison is the witness that a live guest-register cache across it is still correct.
     //
     // The point: the program has to **come back** to the first block, or it runs only once before the target compiles and
     // the bad link is never reached at all (the first version of this case passed for exactly that reason).
@@ -1008,6 +1010,14 @@ fn linking_never_crosses_frame_layouts() {
         snapshot(&stepped, 0),
         snapshot(&cpu, 0),
         "a broken cross-frame link sends rsp off the rails"
+    );
+    // The AArch64 backend reports one frame class for every block (`UNIFORM_FRAME`), so the
+    // fallthrough and the back edge both link even though only the second block touches memory.
+    // With the x64-style class this is 0 and each round returns to the driver.
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        cpu.linked_site_count() >= 2,
+        "a uniform frame must let the memory/non-memory edge link"
     );
 }
 
@@ -1217,5 +1227,240 @@ fn conditional_chain_with_shifted_operand_captures_flags() {
             (expect_r2, expect_r3),
             "r0={r0} r1={r1}"
         );
+    }
+}
+
+#[test]
+fn stack_pair_reuse_matches_interpreter() {
+    // `LIST_BYPASS` drops the loads of a `pop` whose matching `push` is earlier in the same block,
+    // and `LIST_FUSE` the pair's two base updates with them. The three programs below are what
+    // decides whether the preconditions are really checked: a pair that may be collapsed, one where
+    // something reads the base in between, and one where something moves it.
+    //
+    // A write to a *listed* register in between needs no case of its own: in straight-line code it
+    // is overwritten by the pop before anything can read it, so the IR optimiser deletes it and the
+    // elided pop restores the same value either way.
+    #[allow(clippy::type_complexity)]
+    let programs: [(&str, &[u32], (u32, u32, u32)); 3] = [
+        (
+            "plain pair",
+            &[
+                0xE92D_00F0, // push {r4-r7}
+                0xE3A0_3007, // mov  r3, #7  -- neither the base nor a listed register
+                0xE8BD_00F0, // pop  {r4-r7}
+                0xE084_8005, // add  r8, r4, r5
+                0xE580_8000, // str  r8, [r0]
+                0xEAFF_FFFE, // b .
+            ],
+            (DATA + 0x100, 5, 5 + 2),
+        ),
+        (
+            "base read in between",
+            &[
+                0xE92D_00F0, // push {r4-r7}
+                0xE1A0_900D, // mov  r9, sp  -- sees the pushed base, so the pair must not fuse
+                0xE8BD_00F0, // pop  {r4-r7}
+                0xE580_9000, // str  r9, [r0]
+                0xEAFF_FFFE, // b .
+            ],
+            (DATA + 0x100, 5, DATA + 0x100 - 16),
+        ),
+        (
+            "base written in between",
+            &[
+                0xE92D_0010, // push {r4}
+                0xE280_D000, // add  sp, r0, #0  -- moves the base without reading it
+                0xE8BD_0010, // pop  {r4}
+                0xE1A01004,  // mov  r1, r4
+                0xE580_1000, // str  r1, [r0]
+                0xEAFF_FFFE, // b .
+            ],
+            (DATA + 4, 0, 0),
+        ),
+    ];
+    for (name, program, expect) in programs {
+        let mut jit = arm_cpu(program, 0x4000);
+        let mut stepped = arm_cpu(program, 0x4000);
+        for cpu in [&mut jit, &mut stepped] {
+            cpu.state.set_reg(0, DATA);
+            cpu.state.set_reg(1, 0x1111);
+            cpu.state.set_reg(4, 5);
+            cpu.state.set_reg(5, 2);
+            cpu.state.set_reg(6, 3);
+            cpu.state.set_reg(7, 4);
+            cpu.state.set_reg(9, 0);
+            cpu.state.set_reg(13, DATA + 0x100);
+        }
+        jit.set_jit_enabled(true);
+        jit.run_cached(8).unwrap();
+        assert!(jit.compiled_block_count() > 0, "{name}: no JIT path taken");
+        stepped.run(8).unwrap();
+        assert_eq!(
+            snapshot(&stepped, 1),
+            snapshot(&jit, 1),
+            "{name}: the two paths disagree"
+        );
+        assert_eq!(jit.state.reg(13), expect.0, "{name}: sp after the pair");
+        assert_eq!(jit.state.reg(4), expect.1, "{name}: r4 after the pair");
+        assert_eq!(
+            jit.memory.peek_u32(DATA),
+            expect.2,
+            "{name}: the stored word"
+        );
+    }
+}
+
+#[test]
+fn stack_pair_return_matches_interpreter() {
+    // The return half of a frame: `pop {r4, pc}` takes its target from the element the push stored
+    // `lr` into, so `lr` still holds it and the load — and with `LIST_FUSE` the pair's base updates
+    // — can go. The second program overwrites `lr` between the two with a plain ALU, which the guard
+    // has to notice even though `lr` is only named by the *push* (it is `pc` in the pop).
+    let programs: [(&str, &[u32], u32, u32, u32); 3] = [
+        (
+            "plain return",
+            &[
+                0xE92D_4010, // push {r4, lr}
+                0xE3A0_3007, // mov  r3, #7
+                0xE8BD_8010, // pop  {r4, pc} -- returns to `lr`
+                0xE3A0_5011, // mov  r5, #0x11 (skipped)
+                0xE3A0_1022, // mov  r1, #0x22
+                0xE580_1000, // str  r1, [r0]
+                0xEAFF_FFFE, // b .
+            ],
+            0x22,
+            0x1000 + 24,
+            0x1000 + 16,
+        ),
+        (
+            "lr written in between",
+            &[
+                0xE92D_4010, // push {r4, lr}
+                0xE28F_E010, // add  lr, pc, #16 -- overwrites the pushed value with CODE+24
+                0xE8BD_8010, // pop  {r4, pc} -- must still return to the pushed `lr`
+                0xE3A0_5011, // mov  r5, #0x11
+                0xE3A0_1033, // mov  r1, #0x33
+                0xE580_1000, // str  r1, [r0]
+                0xEAFF_FFFE, // b .
+            ],
+            0x33,
+            0x1000 + 24,
+            0x1000 + 16,
+        ),
+        (
+            "return value comes from r5, not lr",
+            &[
+                0xE92D_0030, // push {r4, r5}      -- no lr in the list
+                0xE3A0_3007, // mov  r3, #7
+                0xE8BD_8010, // pop  {r4, pc}      -- must return to the pushed r5
+                0xE3A0_5011, // mov  r5, #0x11
+                0xE3A0_1033, // mov  r1, #0x33
+                0xE580_1000, // str  r1, [r0]
+                0xEAFF_FFFE, // b .
+            ],
+            0x33,
+            0x1000 + 24,
+            // `lr` points somewhere else on purpose: only the pushed `r5` may be used here.
+            0x1000 + 24,
+        ),
+    ];
+    for (name, program, expect_word, expect_pc, entry_lr) in programs {
+        let mut jit = arm_cpu(program, 0x4000);
+        let mut stepped = arm_cpu(program, 0x4000);
+        for cpu in [&mut jit, &mut stepped] {
+            cpu.state.set_reg(0, DATA);
+            cpu.state.set_reg(1, 0x1111);
+            cpu.state.set_reg(4, 5);
+            cpu.state.set_reg(5, CODE + 16);
+            cpu.state.set_reg(13, DATA + 0x100);
+            cpu.state.set_reg(14, entry_lr);
+        }
+        jit.set_jit_enabled(true);
+        jit.run_cached(9).unwrap();
+        assert!(jit.compiled_block_count() > 0, "{name}: no JIT path taken");
+        stepped.run(9).unwrap();
+        assert_eq!(
+            snapshot(&stepped, 1),
+            snapshot(&jit, 1),
+            "{name}: the two paths disagree"
+        );
+        assert_eq!(jit.memory.peek_u32(DATA), expect_word, "{name}: the store");
+        assert_eq!(jit.state.reg(13), DATA + 0x100, "{name}: sp after the pair");
+        assert_eq!(
+            jit.state.reg(15),
+            expect_pc,
+            "{name}: where the pop returned"
+        );
+        assert_eq!(jit.state.reg(4), 5, "{name}: r4 restored");
+    }
+}
+
+#[test]
+fn list_pairs_match_interpreter() {
+    // Adjacent list elements are moved as `ldp`/`stp` pairs. What decides the shape is where each
+    // element lives — a host home for `r0`-`r3`, an `ArmState` slot otherwise — and whether the two
+    // are adjacent guest registers, so the three programs below cover slot pairs, a mixed pair
+    // (home + slot), and a pair of two homes.
+    let programs: [(&str, &[u32]); 3] = [
+        (
+            "eight slot elements",
+            &[
+                0xE92D_0FF0, // push {r4-r11}
+                0xE590_1020, // ldr  r1, [r0, #0x20] -- a memory access, so the pop is *not* elided
+                0xE8BD_0FF0, // pop  {r4-r11}
+                0xE580_4000, // str  r4, [r0]
+                0xE580_5004, // str  r5, [r0, #4]
+                0xE580_A008, // str  r10, [r0, #8]
+                0xEAFF_FFFE, // b .
+            ],
+        ),
+        (
+            "home and slot",
+            &[
+                0xE92D_0038, // push {r3-r5}: r3 is a home, r4/r5 are slots, and three elements
+                0xE590_1020, // ldr  r1, [r0, #0x20] -- clears LISTS_MIN, so the pair path is used
+                0xE8BD_0038, // pop  {r3-r5}
+                0xE580_3000, // str  r3, [r0]
+                0xE580_4004, // str  r4, [r0, #4]
+                0xE580_5008, // str  r5, [r0, #8]
+                0xEAFF_FFFE, // b .
+            ],
+        ),
+        (
+            "two homes and a hole",
+            &[
+                0xE92D_000F, // push {r0-r3}
+                0xE590_1020, // ldr  r1, [r0, #0x20]
+                0xE8BD_000F, // pop  {r0-r3}
+                0xE580_1000, // str  r1, [r0]
+                0xE580_2004, // str  r2, [r0, #4]
+                0xE580_3008, // str  r3, [r0, #8]
+                0xEAFF_FFFE, // b .
+            ],
+        ),
+    ];
+    for (name, program) in programs {
+        let mut jit = arm_cpu(program, 0x4000);
+        let mut stepped = arm_cpu(program, 0x4000);
+        for cpu in [&mut jit, &mut stepped] {
+            cpu.state.set_reg(0, DATA);
+            cpu.state.set_reg(3, 0x33);
+            for r in 4..12u32 {
+                cpu.state.set_reg(r as u8, 0x40 + r);
+            }
+            cpu.state.set_reg(13, DATA + 0x100);
+        }
+        jit.set_jit_enabled(true);
+        jit.run_cached(9).unwrap();
+        assert!(jit.compiled_block_count() > 0, "{name}: no JIT path taken");
+        stepped.run(9).unwrap();
+        assert_eq!(
+            snapshot(&stepped, 4),
+            snapshot(&jit, 4),
+            "{name}: the two paths disagree"
+        );
+        assert_eq!(jit.state.reg(13), DATA + 0x100, "{name}: sp after the pair");
+        assert_eq!(jit.state.reg(4), 0x44, "{name}: r4 restored");
+        assert_eq!(jit.state.reg(10), 0x4A, "{name}: r10 restored");
     }
 }

@@ -1,4 +1,4 @@
-//! A probe: print the machine code a stretch of instructions compiles to, to check what the emitter produced.
+//! Diagnostic: print the machine-code bytes a stretch of instructions compiles to.
 use rynarmic::{Memory, backend, block, memory::SimpleMemory};
 
 const CODE: u32 = 0x1000;
@@ -63,6 +63,64 @@ fn main() {
             0x2383_3001, // orrcs r3, r3, #1
             0xE150_0001, // cmp   r0, r1 (overwrites the flags at the chain's end)
             0xEAFF_FFFE, // b .
+        ],
+    );
+    // The five shapes `dump_words` measures on the AArch64 side, so the two backends' code size can
+    // be compared word for word on identical programs.
+    dump(
+        "exchange loop",
+        &[
+            0xE92D_4010, // push {r4,lr}
+            0xE250_0001, // subs r0, r0, #1
+            0xE8BD_8010, // pop {r4,pc}
+        ],
+    );
+    dump("two-insn self loop", &[0xE250_0001, 0x1AFF_FFFB]);
+    dump(
+        "list loop",
+        &[
+            0xE92D_00F0, // push {r4-r7}
+            0xE8BD_00F0, // pop {r4-r7}
+            0xEAFF_FFFC, // b CODE
+        ],
+    );
+    dump(
+        "reg-reg alu loop",
+        &[
+            0xE082_1003, // add r1, r2, r3
+            0xE584_1000, // str r1, [r4]
+            0xE042_1003, // sub r1, r2, r3
+            0xE584_1000,
+            0xE002_1003, // and r1, r2, r3
+            0xE584_1000,
+            0xE182_1003, // orr r1, r2, r3
+            0xE584_1000,
+            0xE022_1003, // eor r1, r2, r3
+            0xE584_1000,
+            0xE1C2_1003, // bic r1, r2, r3
+            0xE584_1000,
+            0xE250_0001, // subs r0, r0, #1
+            0x1AFF_FFF1, // bne  0x1000
+        ],
+    );
+    dump(
+        "imm-home alu loop",
+        &[
+            0xE282_1001, // add r1, r2, #1
+            0xE282_3002, // add r3, r2, #2
+            0xE021_1003, // eor r1, r1, r3
+            0xE584_1000, // str r1, [r4]
+            0xE250_0001, // subs r0, r0, #1
+            0x1AFF_FFF9, // bne  0x1000
+        ],
+    );
+    dump(
+        "window load/store loop",
+        &[
+            0xE592_1000, // ldr r1, [r2]
+            0xE584_1000, // str r1, [r4]
+            0xE250_0001, // subs r0, r0, #1
+            0x1AFF_FFFD, // bne  0x1000
         ],
     );
 }

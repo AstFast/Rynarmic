@@ -1,7 +1,7 @@
 //! Translate one block out of a plain ARM/Thumb image and print the IR.
 //!
-//! `dump_block_ir` reads a fixed bench blob; this reads whatever image the caller names, so a block
-//! from a real pack can be looked at without a harness around it.
+//! `dump_block_ir` reads a fixed benchmark image; this reads any caller-provided
+//! image without requiring a harness around it.
 //!
 //! Usage: `cargo run --example ir_at -- <image> <address> [arm|thumb] [--ops]`
 

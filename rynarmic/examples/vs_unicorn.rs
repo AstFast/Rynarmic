@@ -3,8 +3,6 @@
 //! Usage: `cargo run --release --example vs_unicorn`
 //!
 //! Two synthetic workloads plus one real one (`__aeabi_uidiv` compiled with `arm-none-eabi-gcc -O2`).
-//! The real workload's image is also written to `target/uc_triage/kernel.bin`, so that a dynarmic comparison program
-//! can read the same bytes.
 //!
 //! Method: best of `ROUNDS` rounds per arm; unicorn stops at the loop exit with `until`, avoiding count's
 //! per-instruction counting overhead. Machine noise is substantial (20% between runs of one binary), so ratios are more trustworthy than absolutes.
@@ -282,13 +280,6 @@ fn bench_unicorn(_work: &Workload) -> Result<f64, String> {
 }
 
 fn main() {
-    // Leave an identical image for a dynarmic comparison program
-    if AVAILABLE {
-        let dir = std::path::Path::new("target/uc_triage");
-        let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(dir.join("kernel.bin"), BLOB);
-    }
-
     println!(
         "one piece of guest machine code, one initial state; best of {ROUNDS} rounds per arm; MIPS.\n"
     );

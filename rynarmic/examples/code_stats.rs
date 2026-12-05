@@ -1,10 +1,10 @@
 //! An emission-quality audit: machine-code bytes per block, and the **marginal** cost with the fixed prologue and epilogue discounted.
 //!
 //! This measure does not depend on machine load, which makes it the steady basis for "how many host instructions does the backend emit
-//! per guest instruction" and a far better A/B metric than MIPS (see the efficiency plan in `docs/PLAN.md`).
+//! per guest instruction and a stable alternative to throughput measurements.
 //!
 //! The fill measurements use "a single-instruction `b .` block is 123 bytes" as the fixed-overhead baseline, with about ±2 bytes of noise;
-//! for exact **instruction counts** use `examples/dump_code.rs` and read the disassembly, which is the only authoritative view.
+//! for exact emitted-byte counts, inspect one block at a time with a fixed prologue and epilogue.
 //!
 //! Usage: `cargo run --release --example code_stats`
 

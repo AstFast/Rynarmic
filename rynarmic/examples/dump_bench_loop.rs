@@ -1,7 +1,6 @@
-//! Triage aid: compile the benchmark's hot loop (a subs/bne back edge) and write the machine code to a file.
+//! Diagnostic aid: compile the benchmark's hot loop and write its machine-code bytes to a file.
 //!
 //! Usage: `cargo run --release --example dump_bench_loop`
-//! Then `objdump -D -b binary -m i386:x86-64 -M att bench_loop.bin`
 
 use rynarmic::{Memory, backend, block, memory::SimpleMemory};
 
@@ -33,5 +32,5 @@ fn main() {
         println!("  {:04X}  {}", j * 16, hex.join(" "));
     }
     std::fs::write("target/bench_loop.bin", &bytes).unwrap();
-    println!("wrote target/bench_loop.bin (disassemble it with objdump)");
+    println!("wrote target/bench_loop.bin");
 }

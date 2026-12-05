@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::backend::{self, CodeArena, ExchangeSlot, JitBlock, JitFn};
+use crate::backend::{self, CodeArena, ExchangeSlot, JitBlock, JitFn, X64Options};
 use crate::block::{self, BasicBlock, Translation};
 use crate::common::bits::cond_holds;
 use crate::decoder::{self, DecodeError};
@@ -143,11 +143,13 @@ pub struct Cpu<M: Memory> {
     /// frames that way. Unlike `jit_enabled`, changing this does **not** clear the cache: it affects
     /// only future translations, and already-compiled blocks keep running.
     compile_budget: Option<u32>,
-    /// Whether to inline accesses inside a window as host `mov`s (P1 in `docs/EFFICIENCY.md`).
+    /// Whether to inline accesses inside a window as host `mov`s.
     ///
     /// The window base is an immediate baked into the machine code, so toggling this has to clear
     /// the cache.
     fastmem_enabled: bool,
+    /// x64-only lowering policies; changing them invalidates compiled code.
+    x64_options: X64Options,
     /// The previous block's entry, cached.
     ///
     /// In a tight loop (`bne` back to the block start) the PC is identical every round, so comparing
@@ -340,7 +342,580 @@ const BLOCK_CACHE_SIZE: usize = 65536;
 /// `log2(BLOCK_CACHE_SIZE)`, used for the folding; change it along with the slot count.
 const CACHE_INDEX_BITS: u32 = 16;
 
+enum X64Trace {
+    CallReturn(Vec<BasicBlock>),
+    NativeDiv(Vec<BasicBlock>),
+    Fallthrough(Vec<BasicBlock>),
+    Dispatch {
+        index: u8,
+        targets: Vec<crate::backend::X64DispatchTarget>,
+    },
+    JumpThrough(Vec<BasicBlock>),
+}
+
 #[inline]
+fn translate_call_return_trace<M: Memory>(
+    memory: &mut M,
+    call: &BasicBlock,
+    thumb: bool,
+) -> Result<Option<Vec<BasicBlock>>, DecodeError> {
+    use crate::ir::{AluOp, Value};
+
+    if thumb || call.ops.len() < 2 {
+        return Ok(None);
+    }
+    let (
+        Some(IrOp::Jump {
+            target: Value::Imm(callee_pc),
+        }),
+        Some(IrOp::Alu {
+            op: AluOp::Mov,
+            dst: Some(14),
+            a: Value::Imm(return_pc),
+            b: None,
+            set_flags: false,
+        }),
+    ) = (call.ops.last(), call.ops.get(call.ops.len() - 2))
+    else {
+        return Ok(None);
+    };
+    if *return_pc != call.next_pc {
+        return Ok(None);
+    }
+    let callee = match block::translate(memory, *callee_pc, thumb)? {
+        Translation::Block(block) => block,
+        Translation::SingleStep => return Ok(None),
+    };
+    let returned = match block::translate(memory, call.next_pc, thumb)? {
+        Translation::Block(block) => block,
+        Translation::SingleStep => return Ok(None),
+    };
+    let callee_tail = &callee.ops[..callee.ops.len().saturating_sub(1)];
+    if callee.has_cond
+        || !matches!(
+            callee.ops.last(),
+            Some(IrOp::JumpExchange {
+                target: Value::Reg(14)
+            })
+        )
+        || callee_tail.iter().any(|op| {
+            matches!(
+                op,
+                IrOp::Jump { .. }
+                    | IrOp::BranchConditional { .. }
+                    | IrOp::JumpExchange { .. }
+                    | IrOp::Swi { .. }
+                    | IrOp::Breakpoint { .. }
+            ) || matches!(
+                op,
+                IrOp::Alu { dst: Some(14), .. }
+                    | IrOp::Mul { dst: 14, .. }
+                    | IrOp::MulHalf { dst: 14, .. }
+                    | IrOp::MulWordHalf { dst: 14, .. }
+                    | IrOp::Clz { dst: 14, .. }
+                    | IrOp::Load { dst: 14, .. }
+            )
+        })
+        || returned.instruction_count > 32
+        || returned.ops.is_empty()
+        || returned.ops[..returned.ops.len() - 1].iter().any(|op| {
+            matches!(
+                op,
+                IrOp::Jump { .. }
+                    | IrOp::BranchConditional { .. }
+                    | IrOp::JumpExchange { .. }
+                    | IrOp::Swi { .. }
+                    | IrOp::Breakpoint { .. }
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let mut blocks = vec![call.clone(), callee, returned];
+    if matches!(blocks[2].ops.last(), Some(IrOp::BranchConditional { .. })) {
+        let continuation = match block::translate(memory, blocks[2].next_pc, thumb) {
+            Ok(Translation::Block(block)) => block,
+            _ => return Ok(Some(blocks)),
+        };
+        let returns_to_call = matches!(
+            continuation.ops.last(),
+            Some(IrOp::Jump { target: Value::Imm(pc) }) if *pc == call.start_pc
+        );
+        if returns_to_call
+            && continuation.instruction_count <= 32
+            && !continuation.ops.is_empty()
+            && !continuation.ops[..continuation.ops.len() - 1]
+                .iter()
+                .any(|op| {
+                    matches!(
+                        op,
+                        IrOp::Jump { .. }
+                            | IrOp::BranchConditional { .. }
+                            | IrOp::JumpExchange { .. }
+                            | IrOp::Swi { .. }
+                            | IrOp::Breakpoint { .. }
+                    )
+                })
+        {
+            blocks.push(continuation);
+        }
+    }
+    Ok(Some(blocks))
+}
+
+#[derive(Clone, Copy)]
+struct DispatchFlags {
+    value: u8,
+    known: u8,
+}
+
+impl DispatchFlags {
+    const N: u8 = 1;
+    const Z: u8 = 2;
+    const C: u8 = 4;
+    const V: u8 = 8;
+
+    fn cmp(a: u32, b: u32) -> Self {
+        let result = a.wrapping_sub(b);
+        Self {
+            value: ((result >> 31) as u8 & 1)
+                | (((result == 0) as u8) << 1)
+                | (((a >= b) as u8) << 2)
+                | ((((a ^ b) & (a ^ result) & 0x8000_0000) != 0) as u8) << 3,
+            known: Self::N | Self::Z | Self::C | Self::V,
+        }
+    }
+
+    fn test(value: u32) -> Self {
+        Self {
+            value: ((value >> 31) as u8 & 1) | (((value == 0) as u8) << 1),
+            known: Self::N | Self::Z,
+        }
+    }
+
+    fn holds(self, cond: u32) -> bool {
+        let n = self.value & Self::N != 0;
+        let z = self.value & Self::Z != 0;
+        let c = self.value & Self::C != 0;
+        let v = self.value & Self::V != 0;
+        let known = |bit: u8| self.known & bit != 0;
+        match cond {
+            0 => known(Self::Z) && z,
+            1 => known(Self::Z) && !z,
+            2 => known(Self::C) && c,
+            3 => known(Self::C) && !c,
+            4 => known(Self::N) && n,
+            5 => known(Self::N) && !n,
+            6 => known(Self::V) && v,
+            7 => known(Self::V) && !v,
+            8 => known(Self::C | Self::Z) && c && !z,
+            9 => known(Self::C | Self::Z) && (!c || z),
+            10 => known(Self::N | Self::V) && n == v,
+            11 => known(Self::N | Self::V) && n != v,
+            12 => known(Self::N | Self::V | Self::Z) && !z && n == v,
+            13 => known(Self::N | Self::V | Self::Z) && (z || n != v),
+            _ => false,
+        }
+    }
+}
+
+enum DispatchStep {
+    Next(u32, u32, crate::backend::X64DispatchFlags),
+    Rejected,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_step<M: Memory>(
+    memory: &mut M,
+    pc: u32,
+    thumb: bool,
+    entry_pc: u32,
+    state_reg: u8,
+    index_reg: u8,
+    state: u32,
+    index: u32,
+) -> Result<DispatchStep, DecodeError> {
+    use crate::ir::{AluOp, Value};
+
+    let block = match block::translate(memory, pc, thumb)? {
+        Translation::Block(block) => block,
+        Translation::SingleStep => return Ok(DispatchStep::Rejected),
+    };
+    let Some(IrOp::BranchConditional { cond, target }) = block.ops.last() else {
+        return Ok(DispatchStep::Rejected);
+    };
+    let Value::Imm(target) = target else {
+        return Ok(DispatchStep::Rejected);
+    };
+    let mut flags = None;
+    let mut exit_flags = crate::backend::X64DispatchFlags::Inherit;
+    let mut recognized = false;
+    for op in &block.ops[..block.ops.len() - 1] {
+        match op {
+            IrOp::Nop => {}
+            IrOp::Alu {
+                op: AluOp::And,
+                dst: Some(dst),
+                a: Value::Reg(src),
+                b: Some(Value::Imm(7)),
+                set_flags: _,
+            } if pc == entry_pc && *src == state_reg && *dst == index_reg => {}
+            IrOp::Alu {
+                op: AluOp::Cmp,
+                a: Value::Reg(reg),
+                b: Some(Value::Imm(value)),
+                set_flags: true,
+                ..
+            } if *reg == index_reg => {
+                flags = Some(DispatchFlags::cmp(index, *value));
+                if pc != entry_pc {
+                    exit_flags = crate::backend::X64DispatchFlags::Compare {
+                        value: *reg,
+                        imm: *value,
+                    };
+                }
+                recognized = true;
+            }
+            IrOp::Alu {
+                op: AluOp::Tst,
+                a: Value::Reg(reg),
+                b: Some(Value::Imm(value)),
+                set_flags: true,
+                ..
+            } if *reg == state_reg && value.is_power_of_two() => {
+                flags = Some(DispatchFlags::test(state & *value));
+                if pc != entry_pc {
+                    exit_flags = crate::backend::X64DispatchFlags::Test {
+                        value: *reg,
+                        imm: *value,
+                    };
+                }
+                recognized = true;
+            }
+            IrOp::Alu {
+                set_flags: true, ..
+            } => return Ok(DispatchStep::Rejected),
+            IrOp::Alu {
+                dst: Some(dst),
+                set_flags: false,
+                ..
+            } if pc == entry_pc && *dst != state_reg && *dst != index_reg => {}
+            IrOp::Alu { .. } => return Ok(DispatchStep::Rejected),
+            IrOp::Load { dst, .. } if pc != entry_pc || *dst == state_reg || *dst == index_reg => {
+                return Ok(DispatchStep::Rejected);
+            }
+            IrOp::Load { .. } if pc == entry_pc => {}
+            IrOp::Load { .. } => return Ok(DispatchStep::Rejected),
+            IrOp::Cond { .. }
+            | IrOp::Mul { .. }
+            | IrOp::MulLong { .. }
+            | IrOp::MulHalf { .. }
+            | IrOp::MulWordHalf { .. }
+            | IrOp::Saturating { .. }
+            | IrOp::Clz { .. }
+            | IrOp::Swap { .. }
+            | IrOp::Store { .. }
+            | IrOp::StoreDouble { .. }
+            | IrOp::LoadDouble { .. }
+            | IrOp::LoadMultiple { .. }
+            | IrOp::StoreMultiple { .. }
+            | IrOp::Jump { .. }
+            | IrOp::BranchConditional { .. }
+            | IrOp::JumpExchange { .. }
+            | IrOp::Swi { .. }
+            | IrOp::Breakpoint { .. }
+            | IrOp::ReadStatus { .. }
+            | IrOp::WriteStatus { .. } => return Ok(DispatchStep::Rejected),
+        }
+    }
+    if !recognized {
+        return Ok(DispatchStep::Rejected);
+    }
+    let taken = flags.expect("recognized dispatch flags").holds(*cond);
+    Ok(DispatchStep::Next(
+        if taken { *target } else { block.next_pc },
+        block.instruction_count,
+        exit_flags,
+    ))
+}
+
+fn translate_dispatch_trace<M: Memory>(
+    memory: &mut M,
+    entry: &BasicBlock,
+    thumb: bool,
+) -> Result<Option<(u8, Vec<crate::backend::X64DispatchTarget>)>, DecodeError> {
+    use crate::ir::{AluOp, Value};
+
+    if thumb || !matches!(entry.ops.last(), Some(IrOp::BranchConditional { .. })) {
+        return Ok(None);
+    }
+    let Some(IrOp::Alu {
+        op: AluOp::And,
+        dst: Some(index_reg),
+        a: Value::Reg(state_reg),
+        b: Some(Value::Imm(7)),
+        ..
+    }) = entry.ops.iter().find(|op| {
+        matches!(
+            op,
+            IrOp::Alu {
+                op: AluOp::And,
+                dst: Some(_),
+                a: Value::Reg(_),
+                b: Some(Value::Imm(7)),
+                ..
+            }
+        )
+    })
+    else {
+        return Ok(None);
+    };
+    if *index_reg == 15 || *state_reg == 15 || *index_reg == *state_reg {
+        return Ok(None);
+    }
+
+    let mut targets = Vec::with_capacity(8);
+    for index in 0..8u32 {
+        let mut pc = entry.start_pc;
+        let state = index;
+        let mut current = index;
+        let mut skipped = 0;
+        let mut exit_flags = crate::backend::X64DispatchFlags::Inherit;
+        for step in 0..16 {
+            match dispatch_step(
+                memory,
+                pc,
+                thumb,
+                entry.start_pc,
+                *state_reg,
+                *index_reg,
+                state,
+                current,
+            )? {
+                DispatchStep::Next(next, charge, flags) => {
+                    pc = next;
+                    if step == 0 {
+                        current = state & 7;
+                    } else {
+                        skipped += charge;
+                        exit_flags = flags;
+                    }
+                }
+                DispatchStep::Rejected if step > 0 => {
+                    targets.push(crate::backend::X64DispatchTarget {
+                        pc,
+                        charge: skipped,
+                        flags: exit_flags,
+                    });
+                    break;
+                }
+                DispatchStep::Rejected => return Ok(None),
+            }
+            if step == 15 {
+                return Ok(None);
+            }
+        }
+    }
+    if targets.iter().all(|target| target.pc == targets[0].pc) {
+        return Ok(None);
+    }
+    for target in &targets {
+        let Translation::Block(_) = block::translate(memory, target.pc, thumb)? else {
+            return Ok(None);
+        };
+    }
+    Ok(Some((*index_reg, targets)))
+}
+
+const MAX_CALL_SELFLOOP_UNROLL_INSNS: u32 = 16;
+
+fn unroll_call_return_trace(blocks: &mut Vec<BasicBlock>) {
+    use crate::ir::Value;
+
+    if blocks.len() != 3
+        || blocks
+            .iter()
+            .map(|block| block.instruction_count)
+            .sum::<u32>()
+            > MAX_CALL_SELFLOOP_UNROLL_INSNS
+        || blocks
+            .iter()
+            .any(|block| block.ops.iter().any(crate::ir::facts::may_fault))
+    {
+        return;
+    }
+    let call_pc = blocks[0].start_pc;
+    let original = blocks[2].clone();
+    let Some(IrOp::BranchConditional { cond, target }) = original.ops.last() else {
+        return;
+    };
+    if *cond >= 14 || *target != Value::Imm(call_pc) {
+        return;
+    }
+    let mut first = original.clone();
+    let Some(IrOp::BranchConditional { cond, target, .. }) = first.ops.last_mut() else {
+        unreachable!();
+    };
+    *cond ^= 1;
+    *target = Value::Imm(original.next_pc);
+    first.next_pc = call_pc;
+    *blocks = vec![
+        blocks[0].clone(),
+        blocks[1].clone(),
+        first,
+        blocks[0].clone(),
+        blocks[1].clone(),
+        original,
+    ];
+}
+
+fn translate_native_div_trace<M: Memory>(
+    memory: &mut M,
+    call: &BasicBlock,
+    thumb: bool,
+    options: X64Options,
+) -> Result<Option<Vec<BasicBlock>>, DecodeError> {
+    use crate::ir::{AluOp, Value};
+
+    if thumb
+        || call.has_cond
+        || call.ops.len() < 2
+        || !options.native_x64_div
+        || options.x64_div_helper == 0
+        || options.x64_div_charge == 0
+    {
+        return Ok(None);
+    }
+    let (
+        Some(IrOp::Jump {
+            target: Value::Imm(target),
+        }),
+        Some(IrOp::Alu {
+            op: AluOp::Mov,
+            dst: Some(14),
+            a: Value::Imm(return_pc),
+            b: None,
+            set_flags: false,
+        }),
+    ) = (call.ops.last(), call.ops.get(call.ops.len() - 2))
+    else {
+        return Ok(None);
+    };
+    if *target != options.x64_div_helper || *return_pc != call.next_pc {
+        return Ok(None);
+    }
+    let returned = match block::translate(memory, call.next_pc, thumb)? {
+        Translation::Block(block) => block,
+        Translation::SingleStep => return Ok(None),
+    };
+    if returned.instruction_count > 32
+        || returned.ops.is_empty()
+        || returned.ops[..returned.ops.len() - 1].iter().any(|op| {
+            matches!(
+                op,
+                IrOp::Jump { .. }
+                    | IrOp::BranchConditional { .. }
+                    | IrOp::JumpExchange { .. }
+                    | IrOp::Swi { .. }
+                    | IrOp::Breakpoint { .. }
+            )
+        })
+        || !matches!(
+            returned.ops.last(),
+            Some(IrOp::Jump { target: Value::Imm(pc) })
+                | Some(IrOp::BranchConditional { target: Value::Imm(pc), .. })
+            if *pc == call.start_pc
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some(vec![call.clone(), returned]))
+}
+
+/// Translates up to eight original blocks along conditional fallthrough edges. A decode failure or
+/// single-step successor ends the trace without discarding the prefix; no synthetic cache entries are made.
+fn translate_fallthrough_trace<M: Memory>(
+    memory: &mut M,
+    initial: &BasicBlock,
+    thumb: bool,
+) -> Result<Vec<BasicBlock>, DecodeError> {
+    use crate::ir::Value;
+
+    let mut blocks = vec![initial.clone()];
+    let mut seen = [initial.start_pc]
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    while blocks.len() < 8 {
+        let Some(IrOp::BranchConditional { target, .. }) = blocks.last().unwrap().ops.last() else {
+            break;
+        };
+        if matches!(target, Value::Imm(pc) if *pc < blocks.last().unwrap().start_pc) {
+            break;
+        }
+        let pc = blocks.last().unwrap().next_pc;
+        if !seen.insert(pc) {
+            break;
+        }
+        match block::translate(memory, pc, thumb)? {
+            Translation::Block(block) => {
+                if matches!(block.ops.last(), Some(IrOp::BranchConditional { target: Value::Imm(target), .. }) if *target == block.start_pc)
+                {
+                    break;
+                }
+                blocks.push(block);
+            }
+            Translation::SingleStep => break,
+        }
+    }
+    Ok(blocks)
+}
+
+/// Fuses one non-call unconditional jump with its branch successor. The successor keeps its own
+/// entry flags, charge and fault PC; only the shared JIT frame is amortized.
+fn translate_jump_through_trace<M: Memory>(
+    memory: &mut M,
+    initial: &BasicBlock,
+    thumb: bool,
+) -> Result<Option<Vec<BasicBlock>>, DecodeError> {
+    use crate::ir::Value;
+
+    let Some(IrOp::Jump {
+        target: Value::Imm(target),
+    }) = initial.ops.last()
+    else {
+        return Ok(None);
+    };
+    if *target == initial.start_pc
+        || initial.instruction_count > 32
+        || initial.ops.iter().any(|op| {
+            crate::ir::facts::writes_reg(op, 14)
+                || crate::ir::facts::writes_reg(op, 15)
+                || matches!(op, IrOp::Swi { .. } | IrOp::Breakpoint { .. })
+        })
+    {
+        return Ok(None);
+    }
+    let Translation::Block(successor) = block::translate(memory, *target, thumb)? else {
+        return Ok(None);
+    };
+    if successor.instruction_count > 32
+        || successor.ops.is_empty()
+        || !matches!(
+            successor.ops.last(),
+            Some(IrOp::BranchConditional {
+                target: Value::Imm(_),
+                ..
+            })
+        )
+        || successor.ops[..successor.ops.len() - 1]
+            .iter()
+            .any(|op| matches!(op, IrOp::Swi { .. } | IrOp::Breakpoint { .. }))
+    {
+        return Ok(None);
+    }
+    Ok(Some(vec![initial.clone(), successor]))
+}
+
 fn cache_index(pc: u32, thumb: bool) -> usize {
     // Thumb instructions are halfword-aligned and ARM word-aligned, so shift both right by one.
     // Taking only the low bits is the same as "address modulo 128 KiB" — precisely the stride
@@ -373,6 +948,7 @@ impl<M: Memory> Cpu<M> {
             jit_enabled: true,
             compile_budget: None,
             fastmem_enabled: true,
+            x64_options: X64Options::default(),
             step_cache: Vec::new(),
             // The cache slots are allocated only once `run_cached` is used, so a purely
             // single-stepping host does not waste the memory
@@ -652,6 +1228,22 @@ impl<M: Memory> Cpu<M> {
         self.fastmem_enabled
     }
 
+    /// Sets x64-only lowering policies and clears compiled code when they change.
+    ///
+    /// Native division is opt-in because the helper address and its ABI are guest-specific. A zero
+    /// helper address or charge leaves the software path in place.
+    pub fn set_x64_options(&mut self, options: X64Options) {
+        if self.x64_options != options {
+            self.x64_options = options;
+            self.invalidate_code_cache();
+        }
+    }
+
+    /// The currently selected x64 lowering policies.
+    pub fn x64_options(&self) -> X64Options {
+        self.x64_options
+    }
+
     /// Whether the JIT is on.
     pub fn jit_enabled(&self) -> bool {
         self.jit_enabled
@@ -764,7 +1356,7 @@ impl<M: Memory> Cpu<M> {
         let exchange = jit.exchange_ptr();
         let start_pc = jit.start_pc();
         let thumb = jit.thumb();
-        let needs_memory = jit.needs_memory();
+        let frame = jit.frame_class();
 
         let first_site = self.link_sites.len();
         for slot in jit.slots() {
@@ -774,11 +1366,11 @@ impl<M: Memory> Cpu<M> {
                 stub: slot.stub,
                 target_pc: slot.target_pc,
                 thumb: slot.thumb,
-                frame: needs_memory,
+                frame,
             });
             // Bucket by target, so `patch_links` need not scan the whole table.
             self.link_index
-                .entry((slot.target_pc, slot.thumb, needs_memory))
+                .entry((slot.target_pc, slot.thumb, frame))
                 .or_default()
                 .push(index);
         }
@@ -786,7 +1378,7 @@ impl<M: Memory> Cpu<M> {
         self.jit_arena.push(jit);
         // The block's own link sites are in the table too: a self-loop (`b .`) links through this
         // very step.
-        self.patch_links(start_pc, thumb, needs_memory, body);
+        self.patch_links(start_pc, thumb, frame, body);
 
         // The other direction: this block's link sites may point at blocks compiled **long ago**
         // (a `b` jumping backwards), and that edge never sees a "target compiled" event, so the
@@ -798,7 +1390,7 @@ impl<M: Memory> Cpu<M> {
         CompiledEntry {
             entry,
             body,
-            frame: needs_memory,
+            frame,
             exchange,
         }
     }
@@ -928,12 +1520,12 @@ impl<M: Memory> Cpu<M> {
                 // SAFETY: the slot is owned by a block in `jit_arena`; `loaded.body` belongs to the
                 // same arena, and the arena is discarded whole (`invalidate_code_cache`), so no
                 // target can dangle.
-                unsafe { (*slot).store(pc, loaded.body) };
+                unsafe { (*slot).store(pc, self.state.thumb(), loaded.body) };
             }
 
             let entry = loaded.entry;
             if !entry.is_null() {
-                // SAFETY: `entry` was produced by `compile::<M>` for the same M as this `Cpu<M>`;
+                // SAFETY: `entry` was produced by `compile_with_options::<M>` for the same M as this `Cpu<M>`;
                 // the code is owned by `jit_arena` and stays valid until `invalidate_code_cache`;
                 // the machine code touches only `state` and `memory`, and finishes before returning.
                 let run: JitFn = unsafe { std::mem::transmute(entry) };
@@ -1059,12 +1651,135 @@ impl<M: Memory> Cpu<M> {
                                 if self.code_arena.remaining() < crate::backend::MIN_BLOCK_ROOM {
                                     self.invalidate_code_cache();
                                 }
-                                match backend::compile::<M>(
-                                    &block,
-                                    thumb,
-                                    windows,
-                                    &mut self.code_arena,
-                                ) {
+                                let mut trace = if self.x64_options.x64_dispatch_tables
+                                    && matches!(
+                                        block.ops.last(),
+                                        Some(IrOp::BranchConditional { .. })
+                                    ) {
+                                    translate_dispatch_trace(&mut self.memory, &block, thumb).map(
+                                        |parts| {
+                                            parts.map(|(index, targets)| X64Trace::Dispatch {
+                                                index,
+                                                targets,
+                                            })
+                                        },
+                                    )
+                                } else {
+                                    Ok(None)
+                                };
+                                if matches!(trace, Ok(None)) {
+                                    trace = if self.x64_options.fuse_native_div_returns
+                                        && self.x64_options.native_x64_div
+                                    {
+                                        translate_native_div_trace(
+                                            &mut self.memory,
+                                            &block,
+                                            thumb,
+                                            self.x64_options,
+                                        )
+                                        .map(|parts| parts.map(X64Trace::NativeDiv))
+                                    } else {
+                                        Ok(None)
+                                    };
+                                }
+                                if matches!(trace, Ok(None)) {
+                                    trace = if self.x64_options.fuse_fallthrough
+                                        && matches!(
+                                            block.ops.last(),
+                                            Some(IrOp::BranchConditional { .. })
+                                        ) {
+                                        translate_fallthrough_trace(&mut self.memory, &block, thumb)
+                                            .map(|parts| {
+                                                let eligible = parts.len() > 1
+                                                    && parts.iter().any(|part| {
+                                                        part.ops
+                                                            .iter()
+                                                            .any(crate::ir::facts::may_fault)
+                                                    });
+                                                eligible.then_some(X64Trace::Fallthrough(parts))
+                                            })
+                                    } else if self.x64_options.fuse_call_returns {
+                                        translate_call_return_trace(&mut self.memory, &block, thumb)
+                                            .map(|parts| parts.map(X64Trace::CallReturn))
+                                    } else {
+                                        Ok(None)
+                                    };
+                                }
+                                if matches!(trace, Ok(None)) && self.x64_options.x64_jump_through {
+                                    trace = translate_jump_through_trace(
+                                        &mut self.memory,
+                                        &block,
+                                        thumb,
+                                    )
+                                    .map(|parts| parts.map(X64Trace::JumpThrough));
+                                }
+                                if self.state.fault != 0 {
+                                    // Speculative successor translation must not move a fetch fault
+                                    // ahead of the current block's execution or an untaken branch.
+                                    let _ = self.take_memory_fault(true);
+                                    trace = Ok(None);
+                                }
+                                let compiled = match trace {
+                                    Ok(Some(X64Trace::Dispatch { index, targets })) => {
+                                        backend::compile_dispatch::<M>(
+                                            &block,
+                                            index,
+                                            &targets,
+                                            thumb,
+                                            windows,
+                                            &mut self.code_arena,
+                                            self.x64_options,
+                                        )
+                                    }
+                                    Ok(Some(X64Trace::Fallthrough(parts))) => {
+                                        backend::compile_with_fallthrough_trace::<M>(
+                                            &parts.iter().collect::<Vec<_>>(),
+                                            thumb,
+                                            windows,
+                                            &mut self.code_arena,
+                                            self.x64_options,
+                                        )
+                                    }
+                                    Ok(Some(X64Trace::NativeDiv(parts))) => {
+                                        backend::compile_with_trace::<M>(
+                                            &parts.iter().collect::<Vec<_>>(),
+                                            thumb,
+                                            windows,
+                                            &mut self.code_arena,
+                                            self.x64_options,
+                                        )
+                                    }
+                                    Ok(Some(X64Trace::CallReturn(mut parts))) => {
+                                        if self.x64_options.unroll_fused_call_selfloops {
+                                            unroll_call_return_trace(&mut parts);
+                                        }
+                                        backend::compile_with_trace::<M>(
+                                            &parts.iter().collect::<Vec<_>>(),
+                                            thumb,
+                                            windows,
+                                            &mut self.code_arena,
+                                            self.x64_options,
+                                        )
+                                    }
+                                    Ok(Some(X64Trace::JumpThrough(parts))) => {
+                                        backend::compile_with_jump_through::<M>(
+                                            &parts.iter().collect::<Vec<_>>(),
+                                            thumb,
+                                            windows,
+                                            &mut self.code_arena,
+                                            self.x64_options,
+                                        )
+                                    }
+                                    Ok(None) => backend::compile_with_options::<M>(
+                                        &block,
+                                        thumb,
+                                        windows,
+                                        &mut self.code_arena,
+                                        self.x64_options,
+                                    ),
+                                    Err(_) => None,
+                                };
+                                match compiled {
                                     Some(jit) => self.register_compiled(jit),
                                     None => CompiledEntry::NONE,
                                 }
@@ -1219,6 +1934,154 @@ impl<M: Memory> Cpu<M> {
 mod tests {
     use super::*;
     use crate::memory::SimpleMemory;
+
+    #[test]
+    fn recognizes_call_return_self_loop() {
+        let mut memory = crate::memory::SimpleMemory::new(0, 0x1000);
+        memory.write_words(0x100, &[0xEB00_000E, 0xE250_0001, 0x1AFF_FFFC, 0xEF00_0000]);
+        memory.write_words(0x140, &[0xE1A0_0000, 0xE12F_FF1E]);
+        let call = match block::translate(&mut memory, 0x100, false).unwrap() {
+            Translation::Block(block) => block,
+            Translation::SingleStep => panic!("call must translate"),
+        };
+        let trace = translate_call_return_trace(&mut memory, &call, false).unwrap();
+        assert!(trace.is_some(), "the synthetic BL/BX loop must be eligible");
+    }
+
+    #[test]
+    fn unroll_call_return_trace_rejects_large_or_faulting_cycles() {
+        let mut memory = SimpleMemory::new(0, 0x1000);
+        memory.write_words(0x100, &[0xEB00_000E, 0xE250_0001, 0x1AFF_FFFC, 0xEF00_0000]);
+        memory.write_words(0x140, &[0xE1A0_0000, 0xE12F_FF1E]);
+        let call = match block::translate(&mut memory, 0x100, false).unwrap() {
+            Translation::Block(block) => block,
+            Translation::SingleStep => panic!("call must translate"),
+        };
+        let mut trace = translate_call_return_trace(&mut memory, &call, false)
+            .unwrap()
+            .unwrap();
+        unroll_call_return_trace(&mut trace);
+        assert_eq!(trace.len(), 6);
+
+        let mut large = translate_call_return_trace(&mut memory, &call, false)
+            .unwrap()
+            .unwrap();
+        large[0].instruction_count = MAX_CALL_SELFLOOP_UNROLL_INSNS + 1;
+        unroll_call_return_trace(&mut large);
+        assert_eq!(large.len(), 3);
+
+        memory.write_words(
+            0x100,
+            &[
+                0xE591_0000,
+                0xEB00_0010,
+                0xE250_0001,
+                0x1AFF_FFFB,
+                0xEF00_0000,
+            ],
+        );
+        memory.write_words(0x14C, &[0xE1A0_0000, 0xE12F_FF1E]);
+        let call = match block::translate(&mut memory, 0x100, false).unwrap() {
+            Translation::Block(block) => block,
+            Translation::SingleStep => panic!("call must translate"),
+        };
+        let mut faulting = translate_call_return_trace(&mut memory, &call, false)
+            .unwrap()
+            .unwrap();
+        unroll_call_return_trace(&mut faulting);
+        assert_eq!(faulting.len(), 3);
+    }
+
+    #[test]
+    fn recognizes_eight_way_dispatch_chain() {
+        let mut program = vec![0; 48];
+        program[0] = 0xE202_3007; // and r3, r2, #7
+        program[1] = 0xE353_0003; // cmp r3, #3
+        program[2] = 0xE284_4001; // add r4, r4, #1
+        program[3] = 0x0A00_001B; // beq case3
+        program[4] = 0xE312_0004; // tst r2, #4
+        program[5] = 0x0A00_0009; // beq low
+        program[6] = 0xE353_0005; // cmp r3, #5
+        program[7] = 0x0A00_001B; // beq case5
+        program[8] = 0xE353_0006; // cmp r3, #6
+        program[9] = 0x0A00_001D; // beq case6
+        program[10] = 0xE353_0004; // cmp r3, #4
+        program[11] = 0x1A00_001F; // bne default
+        program[16] = 0xE312_0001; // tst r2, #1
+        program[17] = 0x1A00_0005; // bne case1
+        program[18] = 0xE353_0002; // cmp r3, #2
+        program[19] = 0x0A00_0007; // beq case2
+        for (index, value) in [
+            (12, 5),
+            (20, 1),
+            (24, 2),
+            (28, 3),
+            (32, 4),
+            (36, 6),
+            (40, 7),
+            (44, 8),
+        ] {
+            program[index] = 0xE280_0000 | value;
+            program[index + 1] = 0xE12F_FF1E;
+        }
+        let mut memory = SimpleMemory::new(0, 0x2000);
+        memory.write_words(0x1000, &program);
+        let entry = match block::translate(&mut memory, 0x1000, false).unwrap() {
+            Translation::Block(block) => block,
+            Translation::SingleStep => panic!("dispatch entry must translate"),
+        };
+        let (index, targets) = translate_dispatch_trace(&mut memory, &entry, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(index, 3);
+        use crate::backend::{X64DispatchFlags, X64DispatchTarget};
+        assert_eq!(
+            targets,
+            [
+                (20, 6, X64DispatchFlags::Compare { value: 3, imm: 2 }),
+                (24, 4, X64DispatchFlags::Test { value: 2, imm: 1 }),
+                (28, 6, X64DispatchFlags::Compare { value: 3, imm: 2 }),
+                (32, 0, X64DispatchFlags::Inherit),
+                (12, 8, X64DispatchFlags::Compare { value: 3, imm: 4 }),
+                (36, 4, X64DispatchFlags::Compare { value: 3, imm: 5 }),
+                (40, 6, X64DispatchFlags::Compare { value: 3, imm: 6 }),
+                (44, 8, X64DispatchFlags::Compare { value: 3, imm: 4 }),
+            ]
+            .map(|(pc, charge, flags)| X64DispatchTarget {
+                pc: 0x1000 + pc * 4,
+                charge,
+                flags,
+            })
+        );
+    }
+
+    #[test]
+    fn recognizes_native_div_return_self_loop() {
+        let mut memory = SimpleMemory::new(0, 0x1000);
+        memory.write_words(
+            0x100,
+            &[
+                0xE381_1001, // orr r1, r1, #1
+                0xEB00_000D, // bl 0x140
+                0xE254_4001, // subs r4, r4, #1
+                0x1AFF_FFFB, // bne 0x100
+                0xEF00_0000, // swi #0
+            ],
+        );
+        memory.write_words(0x140, &[0xE3A0_0077, 0xE12F_FF1E]);
+        let call = match block::translate(&mut memory, 0x100, false).unwrap() {
+            Translation::Block(block) => block,
+            Translation::SingleStep => panic!("call must translate"),
+        };
+        let options = X64Options {
+            native_x64_div: true,
+            x64_div_helper: 0x140,
+            x64_div_charge: 7,
+            ..X64Options::default()
+        };
+        let trace = translate_native_div_trace(&mut memory, &call, false, options).unwrap();
+        assert_eq!(trace.map(|parts| parts.len()), Some(2));
+    }
 
     #[test]
     fn jit_arena_limit_invalidates_before_compiling() {

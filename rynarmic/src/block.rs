@@ -41,7 +41,7 @@ pub enum EntryFlags {
 }
 
 /// A translated basic block.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BasicBlock {
     /// The block's first address.
     pub start_pc: u32,
@@ -71,12 +71,30 @@ pub struct BasicBlock {
     /// treated as live, so a conservative analysis only forgoes an optimization and never computes
     /// the wrong answer.
     pub flag_live_at: Vec<bool>,
+    /// Which flags are still live at each IR position, as a [`flag_read_mask`]-style bit set:
+    /// `flag_live_mask_at[p]` names the bits that some position at or after `p` (up to the next
+    /// full write) may still read. The block exit takes all four, for the same conservative reason
+    /// as [`Self::flag_live_at`], of which this is the finer-grained version.
+    ///
+    /// A backend that can write a subset of the flags independently — one bit of the CPSR word at
+    /// a time — uses this to skip the dead half of a flag computation (`cmp` followed by `bne` only
+    /// ever needs Z, but `merge_flags` would otherwise compute N, C and V as well).
+    pub flag_live_mask_at: Vec<u8>,
 }
 
 impl BasicBlock {
     /// Whether the flags are already dead after position `pos`, i.e. nothing reads them.
     pub fn flags_dead_at(&self, pos: usize) -> bool {
         !self.flag_live_at.get(pos).copied().unwrap_or(true)
+    }
+
+    /// The [`flag_read_mask`] bit set still live at position `pos`; conservative (all four) when
+    /// the table does not reach that far.
+    pub fn flag_mask_at(&self, pos: usize) -> u8 {
+        self.flag_live_mask_at
+            .get(pos)
+            .copied()
+            .unwrap_or(F_N | F_Z | F_C | F_V)
     }
 }
 
@@ -160,7 +178,7 @@ pub fn translate<M: Memory>(
     // then dead-flag elimination. The order matters: value propagation can turn a flag write into a
     // dead one, so running it first gives flag elimination its full opportunity.
     crate::ir::optimize(&mut ops, start_pc);
-    let flag_live_at = eliminate_dead_flags(&mut ops);
+    let (flag_live_at, flag_live_mask_at) = eliminate_dead_flags(&mut ops);
 
     let entry_flags = classify_entry_flags(&ops);
     Ok(Translation::Block(BasicBlock {
@@ -170,6 +188,7 @@ pub fn translate<M: Memory>(
         instruction_count: count,
         has_cond: ops.iter().any(|op| matches!(op, IrOp::Cond { .. })),
         flag_live_at,
+        flag_live_mask_at,
         ops,
         entry_flags,
     }))
@@ -367,6 +386,27 @@ const F_Z: u8 = 2;
 const F_C: u8 = 4;
 const F_V: u8 = 8;
 
+/// Turns a [`flag_read_mask`]-style bit set into the CPSR bit positions of
+/// [`crate::state::Cpsr`], so a backend that can write individual flags knows which bits a
+/// position still needs.
+#[cfg_attr(not(feature = "wasm-backend"), allow(dead_code))]
+pub(crate) fn cpsr_bits(mask: u8) -> u32 {
+    let mut bits = 0;
+    if mask & F_N != 0 {
+        bits |= Cpsr::N;
+    }
+    if mask & F_Z != 0 {
+        bits |= Cpsr::Z;
+    }
+    if mask & F_C != 0 {
+        bits |= Cpsr::C;
+    }
+    if mask & F_V != 0 {
+        bits |= Cpsr::V;
+    }
+    bits
+}
+
 /// Whether the operand **defines** the shifter carry.
 ///
 /// The crucial distinction: with a shift amount of zero (or an immediate rotate of zero) the C flag
@@ -411,7 +451,7 @@ fn cond_flag_mask(cond: u32) -> u8 {
 /// A guard writes no flags itself, and whether the operations it guards run at all depends on the
 /// flags as they stand — so [`eliminate_dead_flags`] handles those separately as "may not execute",
 /// and they take no part in the write test here.
-fn flag_write_mask(op: &IrOp) -> u8 {
+pub(crate) fn flag_write_mask(op: &IrOp) -> u8 {
     match op {
         IrOp::Alu {
             op: alu,
@@ -563,17 +603,68 @@ fn uses_register_shift(op: AluOp, a: Value, b: Option<Value>) -> bool {
     )
 }
 
+/// The flag-liveness mask table for `ops`, with `exit` naming the flags still needed **past** the
+/// last position.
+///
+/// This exists as a separate function because narrowing the tail is tempting and almost always
+/// unsound: the guest's CPSR is architectural state, so a bit written by a `cmp` and never read
+/// inside the block may still be read by the *host* once the core returns (`state.cpsr` is stored
+/// on the way out) or by a later block that a partial write did not overwrite. Narrowing `exit` is
+/// only safe for a backend that keeps a deferred representation and materializes on demand; this
+/// emitter always passes all four, and [`BasicBlock::flag_live_mask_at`] is that table.
+pub(crate) fn flag_live_mask_with(ops: &[IrOp], exit: u8) -> Vec<u8> {
+    let mut live = exit;
+    let mut mask = vec![0u8; ops.len() + 1];
+    mask[ops.len()] = exit;
+
+    let mut conditional = vec![false; ops.len()];
+    let mut cursor = 0;
+    while cursor < ops.len() {
+        if let IrOp::Cond { skip, .. } = ops[cursor] {
+            let end = (cursor + 1 + skip as usize).min(ops.len());
+            for slot in &mut conditional[cursor + 1..end] {
+                *slot = true;
+            }
+            cursor = end;
+        } else {
+            cursor += 1;
+        }
+    }
+
+    // Backward data flow: entry liveness = (exit liveness & !write) | read. A guarded write cannot
+    // kill an earlier one: when its condition is false the earlier bits are still live.
+    for (index, op) in ops.iter().enumerate().rev() {
+        let read = flag_read_mask(op);
+        let write = flag_write_mask(op);
+        if conditional[index] {
+            live |= read;
+        } else {
+            live = (live & !write) | read;
+        }
+        mask[index] = live;
+    }
+    mask
+}
+
 /// Eliminates dead flag writes inside the block, returning the flag-liveness table aligned with the
 /// IR (see [`BasicBlock::flag_live_at`]).
 ///
 /// Liveness runs backwards from the block's end: a flag write with no read **before it is
 /// overwritten** is dead. Note that the flags at a block exit may be live for a successor, so the
 /// initial liveness takes all four bits (conservative, but it keeps the result correct across
-/// blocks; CFG-based cross-block analysis is left for later).
-fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> Vec<bool> {
-    let mut live = F_N | F_Z | F_C | F_V;
-    let mut dead = vec![false; ops.len()];
-    let mut live_at = vec![true; ops.len() + 1];
+/// blocks; a backend with CFG knowledge refines the tail with [`flag_live_mask_with`]).
+fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> (Vec<bool>, Vec<u8>) {
+    let live_mask = flag_live_mask_with(ops, F_N | F_Z | F_C | F_V);
+    let live_at: Vec<bool> = live_mask.iter().map(|mask| *mask != 0).collect();
+    // A write whose bits nobody needs at the next position is dead: `write & live[index + 1] == 0`.
+    let dead: Vec<bool> = ops
+        .iter()
+        .enumerate()
+        .map(|(index, op)| {
+            let write = flag_write_mask(op);
+            write != 0 && write & live_mask[index + 1] == 0
+        })
+        .collect();
 
     // Mark the operations covered by a condition guard.
     //
@@ -601,33 +692,23 @@ fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> Vec<bool> {
     // and writes the same flag, and the C it reads comes from an **earlier** definition. Folding
     // the read in first and then clearing everything would judge the very C write ADCS depends on
     // dead.
-    for (index, op) in ops.iter().enumerate().rev() {
-        let read = flag_read_mask(op);
-        let write = flag_write_mask(op);
-
-        // A guarded write can be dead as well: if it runs it writes only these bits, if it does not
-        // run nothing happens, and either way nobody reads them — so the flag side effect alone can
-        // go (the operation stays, because `skip` is a fixed number). But it **still cannot** count
-        // as killing an earlier write: with the condition false, the bits written earlier are still
-        // live.
-        if write != 0 && write & live == 0 {
-            dead[index] = true;
-        }
-        if conditional[index] {
-            live |= read;
-        } else {
-            live = (live & !write) | read;
-        }
-        live_at[index] = live != 0;
-    }
+    //
+    // A guarded write can be dead as well: if it runs it writes only these bits, if it does not run
+    // nothing happens, and either way nobody reads them — so the flag side effect alone can go (the
+    // operation stays, because `skip` is a fixed number). But it **still cannot** count as killing
+    // an earlier write: with the condition false, the bits written earlier are still live, which is
+    // why `flag_live_mask_with` treats a guarded write as "read only" and the mask table already
+    // encodes that.
 
     if !dead.iter().any(|is_dead| *is_dead) {
-        return live_at;
+        return (live_at, live_mask);
     }
 
     let tail = live_at[ops.len()];
+    let tail_mask = live_mask[ops.len()];
     let mut rebuilt = Vec::with_capacity(ops.len());
     let mut rebuilt_live = Vec::with_capacity(ops.len() + 1);
+    let mut rebuilt_mask = Vec::with_capacity(ops.len() + 1);
     for (index, op) in ops.drain(..).enumerate() {
         if !dead[index] {
             rebuilt.push(op);
@@ -636,6 +717,7 @@ fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> Vec<bool> {
             // position when deciding whether the flags are dead. A differential test caught this
             // once.
             rebuilt_live.push(live_at[index]);
+            rebuilt_mask.push(live_mask[index]);
             continue;
         }
         // A guarded operation cannot be deleted (`Cond`'s skip is a fixed number computed at
@@ -732,9 +814,11 @@ fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> Vec<bool> {
         }
         if rebuilt.len() > before {
             rebuilt_live.push(live_at[index]);
+            rebuilt_mask.push(live_mask[index]);
         }
     }
     rebuilt_live.push(tail);
+    rebuilt_mask.push(tail_mask);
     *ops = rebuilt;
-    rebuilt_live
+    (rebuilt_live, rebuilt_mask)
 }

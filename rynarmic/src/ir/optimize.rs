@@ -144,7 +144,7 @@ pub fn optimize(ops: &mut Vec<IrOp>, start_pc: u32) {
     };
     let before_len = ops.len();
     if debug_on() {
-        // Triage: dump everything before and after a change (block start pc included), to locate
+        // Diagnostic: dump everything before and after a change (block start pc included), to locate
         // the deletion logged inside optimize_inner
         let before: Vec<String> = ops.iter().map(|op| format!("  {op:?}")).collect();
         optimize_inner(ops, do_prop, do_dce);

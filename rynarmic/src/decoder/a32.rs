@@ -258,8 +258,14 @@ fn misc_and_data_processing(inst: u32, pc: u32, ops: &mut Vec<IrOp>) -> Result<(
         return Ok(());
     }
 
-    // MRS: 0001 0000 1111 Rd 0000 0000 0000
-    if field20 == 0x10 && bitops::bits(inst, 19, 16) == 0xF && bitops::bits(inst, 11, 0) == 0 {
+    // MRS: 0001 0000 1111 Rd 0000 0000 0000 (CPSR), 0001 0100 1111 Rd 0000 0000 0000 (SPSR)
+    //
+    // The SPSR form is the *same* instruction with bit 22 set, so it is a different `field20`
+    // (0x14) and used to fall through to the halfword-multiply family below.
+    if (field20 == 0x10 || field20 == 0x14)
+        && bitops::bits(inst, 19, 16) == 0xF
+        && bitops::bits(inst, 11, 0) == 0
+    {
         ops.push(IrOp::ReadStatus {
             dst: bitops::bits(inst, 15, 12) as u8,
             spsr: bitops::bit(inst, 22) == 1,
@@ -267,8 +273,12 @@ fn misc_and_data_processing(inst: u32, pc: u32, ops: &mut Vec<IrOp>) -> Result<(
         return Ok(());
     }
 
-    // MSR (reg): 0001 0010 mask 1111 0000 0000 Rm
-    if field20 == 0x12 && bitops::bits(inst, 15, 12) == 0xF && bitops::bits(inst, 11, 4) == 0 {
+    // MSR (reg): 0001 0010 mask 1111 0000 0000 Rm, with bit 22 selecting CPSR or SPSR (field20
+    // 0x12 or 0x16).
+    if (field20 == 0x12 || field20 == 0x16)
+        && bitops::bits(inst, 15, 12) == 0xF
+        && bitops::bits(inst, 11, 4) == 0
+    {
         ops.push(IrOp::WriteStatus {
             src: Value::Reg(bitops::bits(inst, 3, 0) as u8),
             mask: psr_mask(inst),
@@ -277,8 +287,8 @@ fn misc_and_data_processing(inst: u32, pc: u32, ops: &mut Vec<IrOp>) -> Result<(
         return Ok(());
     }
 
-    // MSR (imm): 0011 0010 mask 1111 rotate imm8
-    if field20 == 0x32 && bitops::bits(inst, 15, 12) == 0xF {
+    // MSR (imm): 0011 0010 mask 1111 rotate imm8 (0x32 CPSR, 0x36 SPSR)
+    if (field20 == 0x32 || field20 == 0x36) && bitops::bits(inst, 15, 12) == 0xF {
         let (value, _) = bitops::expand_imm_c(inst & 0xFFF, false);
         ops.push(IrOp::WriteStatus {
             src: Value::Imm(value),

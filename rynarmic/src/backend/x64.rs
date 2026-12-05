@@ -46,6 +46,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::backend::code_arena::CodeArena;
+use crate::backend::{X64DispatchFlags, X64DispatchTarget, X64Options};
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x64::X64Relocation};
 
 use crate::block::{BasicBlock, EntryFlags, flag_read_mask};
@@ -185,6 +186,22 @@ struct MemFuncs {
     /// The inlinable window list; `[0]` is the primary window, whose base is resident in `WINDOW`
     /// and against which accesses to compile-time constant addresses are likewise based (see `emit_read_value`).
     windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
+    out_of_line_slow: bool,
+    compact_flag_descriptors: bool,
+    shift_xor_leaf: bool,
+    scaled_u32_address: bool,
+}
+
+struct MemorySlow {
+    label: dynasmrt::DynamicLabel,
+    continuation: dynasmrt::DynamicLabel,
+    fault: dynasmrt::DynamicLabel,
+    kind: MemorySlowKind,
+}
+
+enum MemorySlowKind {
+    Read { function: usize },
+    Write { function: usize, value: u8 },
 }
 
 impl MemFuncs {
@@ -206,6 +223,10 @@ fn mem_funcs<M: Memory>() -> MemFuncs {
         read: read.map(|f| f as usize),
         write: write.map(|f| f as usize),
         windows: [None; crate::memory::MAX_WINDOWS],
+        out_of_line_slow: false,
+        compact_flag_descriptors: false,
+        shift_xor_leaf: false,
+        scaled_u32_address: false,
     }
 }
 
@@ -245,7 +266,7 @@ impl LinkSlot {
     }
 }
 
-/// The **monomorphic inline cache** for an exchange branch (`bx`, `pop {pc}`, `mov pc`).
+/// The **monomorphic inline cache** for an exchange branch (`bx`, `pop {pc}`, a load into PC).
 ///
 /// A block has at most one exchange terminator, so one slot per block suffices. The machine code references the slot's
 /// absolute address as an immediate and, on a hit, jumps straight into the target's **body**, skipping prologue and epilogue — which is exactly
@@ -256,19 +277,19 @@ impl LinkSlot {
 /// clears every block at once), so no jump can dangle with its source alive and its target freed.
 #[repr(C)]
 pub struct ExchangeSlot {
-    /// The cached target guest address (bit 0 cleared). The initial `u32::MAX` is odd,
-    /// while a masked PC is always even, so it can never match by accident.
-    pc: AtomicU32,
+    /// The masked target PC with the original bit 0 retained as the ISA key. The initial odd value
+    /// cannot match an ARM target; its entry points at this block's safe epilogue for the Thumb edge case.
+    key: AtomicU32,
     /// Alignment padding so that `entry` lands on an 8-byte boundary (the machine code reads `[slot+8]`).
     _pad: u32,
-    /// The absolute address of the target's body; 0 means not cached.
+    /// The absolute address of the target's body, or this block's epilogue before the first fill.
     entry: AtomicU64,
 }
 
 impl Default for ExchangeSlot {
     fn default() -> Self {
         Self {
-            pc: AtomicU32::new(u32::MAX),
+            key: AtomicU32::new(u32::MAX),
             _pad: 0,
             entry: AtomicU64::new(0),
         }
@@ -281,14 +302,15 @@ impl ExchangeSlot {
         self
     }
 
-    /// Fills in `(target pc, target body)`.
+    /// Fills in `(target pc, target ISA, target body)`.
     ///
-    /// Write `entry` before `pc`: the reading side (machine code) compares `pc` first and reads `entry` only on a hit,
-    /// so as long as the two writes are not reordered, it never sees "pc matches but entry is still the old value".
+    /// Bit 0 of the key is the ISA, so the same masked PC in ARM and Thumb cannot share a body.
+    /// Write `entry` before `key`: the reading side compares the key first and reads `entry` only on a hit,
+    /// so as long as the two writes are not reordered, it never sees "key matches but entry is still the old value".
     /// x86's TSO makes stores visible in program order, so `Release` and `Relaxed` cost the same here.
-    pub fn store(&self, pc: u32, entry: *const u8) {
+    pub fn store(&self, pc: u32, thumb: bool, entry: *const u8) {
         self.entry.store(entry as u64, Ordering::Release);
-        self.pc.store(pc, Ordering::Release);
+        self.key.store(pc | u32::from(thumb), Ordering::Release);
     }
 }
 
@@ -361,7 +383,9 @@ impl JitBlock {
     }
 
     #[inline]
-    pub fn needs_memory(&self) -> bool {
+    /// The frame layout class: only blocks with the same class may link, because only
+    /// memory-using blocks save RBP and reserve the callback spill area.
+    pub fn frame_class(&self) -> bool {
         self.needs_memory
     }
 
@@ -414,6 +438,38 @@ fn jit_log() -> bool {
     jit_log_level() >= 1
 }
 
+/// Recognizes the unconditional A32 `BL __aeabi_uidiv` shape without treating a tail call as a call.
+fn native_div_call(block: &BasicBlock, thumb: bool, options: X64Options) -> Option<(u32, u32)> {
+    if thumb
+        || block.has_cond
+        || !options.native_x64_div
+        || options.x64_div_helper == 0
+        || options.x64_div_charge == 0
+    {
+        return None;
+    }
+    let IrOp::Jump {
+        target: Value::Imm(target),
+    } = *block.ops.last()?
+    else {
+        return None;
+    };
+    if target != options.x64_div_helper {
+        return None;
+    }
+    let IrOp::Alu {
+        op: AluOp::Mov,
+        dst: Some(14),
+        a: Value::Imm(return_pc),
+        b: None,
+        set_flags: false,
+    } = *block.ops.get(block.ops.len().checked_sub(2)?)?
+    else {
+        return None;
+    };
+    (return_pc == block.next_pc).then_some((options.x64_div_helper, options.x64_div_charge))
+}
+
 /// Compiles one basic block to machine code; returns `None` when it contains an unsupported operation.
 ///
 /// The generic parameter `M` decides the actual addresses of the access callbacks: function addresses go into the machine code as immediates,
@@ -429,7 +485,165 @@ pub fn compile<M: Memory>(
     windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
     arena: &mut CodeArena,
 ) -> Option<JitBlock> {
-    if !block.ops.iter().all(is_supported) {
+    compile_with_options::<M>(block, thumb, windows, arena, X64Options::default())
+}
+
+/// Compiles one block with explicit x64-only lowering policies.
+pub fn compile_with_options<M: Memory>(
+    block: &BasicBlock,
+    thumb: bool,
+    windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
+    arena: &mut CodeArena,
+    options: X64Options,
+) -> Option<JitBlock> {
+    compile_parts::<M>(
+        &[block],
+        thumb,
+        windows,
+        arena,
+        options,
+        TraceKind::CallReturn,
+        None,
+    )
+}
+
+fn is_unrolled_call_selfloop(blocks: &[&BasicBlock]) -> bool {
+    if blocks.len() != 6 {
+        return false;
+    }
+    let repeats = 2;
+    if !(0..3).all(|index| {
+        (1..repeats).all(|repeat| {
+            blocks[index].start_pc == blocks[index + repeat * 3].start_pc
+                && blocks[index].instruction_count == blocks[index + repeat * 3].instruction_count
+        })
+    }) {
+        return false;
+    }
+    let original_index = (repeats - 1) * 3 + 2;
+    let Some(IrOp::BranchConditional {
+        cond: original_cond,
+        target: original_target,
+        ..
+    }) = blocks[original_index].ops.last()
+    else {
+        return false;
+    };
+    *original_cond < 14
+        && (0..repeats - 1).all(|repeat| {
+            let index = repeat * 3 + 2;
+            let Some(IrOp::BranchConditional { cond, target, .. }) = blocks[index].ops.last()
+            else {
+                return false;
+            };
+            *cond == (*original_cond ^ 1)
+                && matches!(target, Value::Imm(pc) if *pc == blocks[original_index].next_pc)
+                && matches!(original_target, Value::Imm(pc) if *pc == blocks[index].next_pc)
+        })
+}
+
+pub fn compile_with_trace<M: Memory>(
+    blocks: &[&BasicBlock],
+    thumb: bool,
+    windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
+    arena: &mut CodeArena,
+    options: X64Options,
+) -> Option<JitBlock> {
+    compile_parts::<M>(
+        blocks,
+        thumb,
+        windows,
+        arena,
+        options,
+        if blocks.len() > 1 && native_div_call(blocks[0], thumb, options).is_some() {
+            TraceKind::NativeDiv
+        } else {
+            TraceKind::CallReturn
+        },
+        None,
+    )
+}
+
+pub fn compile_with_jump_through<M: Memory>(
+    blocks: &[&BasicBlock],
+    thumb: bool,
+    windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
+    arena: &mut CodeArena,
+    options: X64Options,
+) -> Option<JitBlock> {
+    compile_parts::<M>(
+        blocks,
+        thumb,
+        windows,
+        arena,
+        options,
+        TraceKind::JumpThrough,
+        None,
+    )
+}
+
+/// Compiles conditional-branch fallthrough successors as independently charged parts of one trace.
+pub fn compile_with_fallthrough_trace<M: Memory>(
+    blocks: &[&BasicBlock],
+    thumb: bool,
+    windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
+    arena: &mut CodeArena,
+    options: X64Options,
+) -> Option<JitBlock> {
+    compile_parts::<M>(
+        blocks,
+        thumb,
+        windows,
+        arena,
+        options,
+        TraceKind::Fallthrough,
+        None,
+    )
+}
+
+pub fn compile_dispatch<M: Memory>(
+    block: &BasicBlock,
+    index: u8,
+    targets: &[X64DispatchTarget],
+    thumb: bool,
+    windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
+    arena: &mut CodeArena,
+    options: X64Options,
+) -> Option<JitBlock> {
+    if targets.len() != 8 || index == 15 {
+        return None;
+    }
+    compile_parts::<M>(
+        &[block],
+        thumb,
+        windows,
+        arena,
+        options,
+        TraceKind::Dispatch,
+        Some((index, targets)),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraceKind {
+    CallReturn,
+    NativeDiv,
+    Fallthrough,
+    Dispatch,
+    JumpThrough,
+}
+
+fn compile_parts<M: Memory>(
+    blocks: &[&BasicBlock],
+    thumb: bool,
+    windows: [Option<FastWindow>; crate::memory::MAX_WINDOWS],
+    arena: &mut CodeArena,
+    options: X64Options,
+    kind: TraceKind,
+    dispatch: Option<(u8, &[X64DispatchTarget])>,
+) -> Option<JitBlock> {
+    let block = *blocks.first()?;
+    if blocks.iter().any(|part| !part.ops.iter().all(is_supported)) {
         if jit_log() {
             let bad = block
                 .ops
@@ -454,14 +668,15 @@ pub fn compile<M: Memory>(
     // The single exit for access faults: every callback access in the block `jne`s here
     let fault = ops.new_dynamic_label();
     let mut slots: Vec<Box<LinkSlot>> = Vec::new();
-    // The exchange terminator's inline-cache slot: its address is embedded in the machine code, so it is allocated up front and lives with the block.
-    // Only a block ending in `JumpExchange` emits this code (see `emit_ops`); others need no slot.
-    let has_exchange = matches!(block.ops.last(), Some(IrOp::JumpExchange { .. }));
+    let mut memory_slows: Vec<MemorySlow> = Vec::new();
+    let last = *blocks.last()?;
+    // Only the final part can end in an exchange in a fallthrough trace; intermediate parts end in branches.
+    let has_exchange = matches!(last.ops.last(), Some(IrOp::JumpExchange { .. }));
     let exchange = has_exchange.then(|| Box::new(ExchangeSlot::default()));
 
     // A block that does not access memory neither saves `MEM` nor makes room for a callback's shadow space —
     // and that prologue and epilogue is where a small loop's block overhead mostly sits.
-    let needs_memory = uses_memory(block);
+    let needs_memory = blocks.iter().any(|part| uses_memory(part));
 
     // ---- Prologue: save the callee-saved registers we clobber, load state (/memory), CPSR and the budget ----
     dynasm!(ops
@@ -502,29 +717,519 @@ pub fn compile<M: Memory>(
     // "charge the budget, then the body". All blocks on a chain share a frame layout, and the exit runs the last block's own epilogue.
     dynasm!(ops ; => body);
     let body_off = ops.offset().0;
-    dynasm!(ops ; sub Rd(BUDGET), block.instruction_count as i32);
-
+    let mut parts: Vec<BasicBlock> = if kind == TraceKind::Dispatch {
+        let mut part = block.clone();
+        part.ops.pop();
+        vec![part]
+    } else {
+        blocks[..blocks.len() - 1]
+            .iter()
+            .map(|part| {
+                if matches!(kind, TraceKind::Fallthrough | TraceKind::NativeDiv) {
+                    (*part).clone()
+                } else if matches!(
+                    part.ops.last(),
+                    Some(IrOp::Jump { .. } | IrOp::JumpExchange { .. })
+                ) {
+                    BasicBlock {
+                        ops: part.ops[..part.ops.len() - 1].to_vec(),
+                        ..(*part).clone()
+                    }
+                } else {
+                    (*part).clone()
+                }
+            })
+            .collect()
+    };
     let mut funcs = mem_funcs::<M>();
     funcs.windows = windows;
-    if !emit_ops(
-        &mut ops,
-        block,
-        &funcs,
-        epilogue,
-        fallthrough,
-        thumb,
-        body,
-        fault,
-        exchange.as_deref(),
-        &mut slots,
-    ) {
-        if jit_log() {
-            eprintln!(
-                "jit: block {:#x} not compiled (emitter gave up: the flag representation cannot be maintained in-block, {} instructions)",
-                block.start_pc, block.instruction_count
+    funcs.out_of_line_slow = options.out_of_line_memory_slow;
+    funcs.compact_flag_descriptors = options.compact_flag_descriptors;
+    funcs.shift_xor_leaf = options.x64_shift_xor_leaf;
+    funcs.scaled_u32_address = options.x64_scaled_u32_address;
+    let fused_self_loop = matches!(kind, TraceKind::CallReturn | TraceKind::NativeDiv)
+        && blocks.len() > 1
+        && match last.ops.last() {
+            Some(IrOp::Jump {
+                target: Value::Imm(pc),
+            })
+            | Some(IrOp::BranchConditional {
+                target: Value::Imm(pc),
+                ..
+            }) => *pc == block.start_pc,
+            _ => false,
+        };
+    let unrolled_call_selfloop = options.unroll_fused_call_selfloops
+        && kind == TraceKind::CallReturn
+        && is_unrolled_call_selfloop(blocks);
+    let hot_backedge_eligible = fused_self_loop
+        && options.fuse_hot_backedges
+        && matches!(
+            block.entry_flags,
+            EntryFlags::Discards | EntryFlags::NoAccess
+        );
+    // A fused backedge may skip the descriptor only when the trace entry does not read old flags.
+    // The taken path rechecks the whole-trace charge and jumps straight to the fast body; otherwise
+    // it materializes the just-computed flags and returns to the driver at the trace start.
+    let mut hot_backedge: Option<(u32, u32, dynasmrt::DynamicLabel)> = None;
+    let call_lr_return_pc = if kind == TraceKind::CallReturn && fused_self_loop {
+        let return_pc = match blocks[0].ops.get(blocks[0].ops.len() - 2) {
+            Some(IrOp::Alu {
+                op: AluOp::Mov,
+                dst: Some(14),
+                a: Value::Imm(pc),
+                ..
+            }) => Some(*pc),
+            _ => None,
+        };
+        let lr_unread = !parts
+            .iter()
+            .any(|part| matches!(part.ops.last(), Some(IrOp::BranchConditional { .. })))
+            && blocks[1..].iter().all(|part| {
+                let end = if matches!(part.ops.last(), Some(IrOp::JumpExchange { .. })) {
+                    part.ops.len() - 1
+                } else {
+                    part.ops.len()
+                };
+                part.ops[..end]
+                    .iter()
+                    .all(|op| !crate::ir::facts::reads_reg(op, 14))
+            })
+            && blocks[1..]
+                .iter()
+                .all(|part| part.ops.iter().all(|op| !crate::ir::facts::may_fault(op)));
+        return_pc.filter(|_| lr_unread)
+    } else {
+        None
+    };
+    let call_loop_leaf_shape = options
+        .x64_call_loop_leaf
+        .then(|| call_loop_leaf(blocks))
+        .flatten();
+    if options.x64_call_loop_leaf && jit_log_level() >= 3 {
+        eprintln!(
+            "jit: call-loop candidate {:#x}, {} blocks: {:?}",
+            block.start_pc,
+            blocks.len(),
+            call_loop_leaf_shape
+        );
+    }
+    let mut custom_call_loop_emitted = false;
+    let fast_epilogue = ops.new_dynamic_label();
+    let fast_fallthrough = ops.new_dynamic_label();
+    let mut call_part_faults = Vec::new();
+    let mut final_fault = fault;
+    let fast = ops.new_dynamic_label();
+    if kind == TraceKind::Dispatch {
+        let (index, targets) = dispatch.expect("dispatch trace metadata");
+        let required = block.instruction_count
+            + targets
+                .iter()
+                .map(|target| target.charge)
+                .max()
+                .unwrap_or(0);
+        dynasm!(ops
+            ; cmp Rd(BUDGET), required as i32
+            ; jg => fast
+            ; sub Rd(BUDGET), block.instruction_count as i32
+        );
+        let cold_fault = ops.new_dynamic_label();
+        call_part_faults.push((cold_fault, block.start_pc));
+        if !emit_ops(
+            &mut ops,
+            block,
+            &funcs,
+            epilogue,
+            fallthrough,
+            thumb,
+            body,
+            cold_fault,
+            exchange.as_deref(),
+            None,
+            None,
+            &mut slots,
+            &mut memory_slows,
+        ) {
+            return None;
+        }
+        dynasm!(ops
+            ; => fast
+            ; sub Rd(BUDGET), block.instruction_count as i32
+        );
+        let hot_fault = ops.new_dynamic_label();
+        call_part_faults.push((hot_fault, block.start_pc));
+        let next = ops.new_dynamic_label();
+        if !emit_ops(
+            &mut ops,
+            &parts[0],
+            &funcs,
+            epilogue,
+            next,
+            thumb,
+            body,
+            hot_fault,
+            None,
+            None,
+            None,
+            &mut slots,
+            &mut memory_slows,
+        ) {
+            return None;
+        }
+        dynasm!(ops ; => next);
+        emit_dispatch(
+            &mut ops,
+            epilogue,
+            block.next_pc,
+            index,
+            targets,
+            thumb,
+            options.compact_flag_descriptors,
+            &mut slots,
+        );
+    } else if kind == TraceKind::Fallthrough {
+        // Unlike call fusion, these parts can fault: each callback exit must report its own block start.
+        let mut faults = Vec::with_capacity(blocks.len());
+        for index in 0..parts.len() {
+            let next = ops.new_dynamic_label();
+            let fault = ops.new_dynamic_label();
+            faults.push((fault, blocks[index].start_pc));
+            if index != 0 {
+                // An unfused fallthrough is an external link: it checks the budget before charging
+                // the successor. Preserve that handoff so a trace cannot run past the caller's limit.
+                dynasm!(ops
+                    ; mov Rd(RESULT), blocks[index].start_pc as i32
+                    ; cmp Rd(BUDGET), 0
+                    ; jle => epilogue
+                );
+            }
+            dynasm!(ops ; sub Rd(BUDGET), parts[index].instruction_count as i32);
+            if !emit_ops(
+                &mut ops,
+                &parts[index],
+                &funcs,
+                epilogue,
+                next,
+                thumb,
+                body,
+                fault,
+                None,
+                None,
+                None,
+                &mut slots,
+                &mut memory_slows,
+            ) {
+                return None;
+            }
+            // The taken arm emitted by `emit_ops` bypasses this label, so it skips all later charges.
+            // A fresh `emit_ops` call restores this part's own EntryFlags and liveness semantics.
+            dynasm!(ops ; => next);
+        }
+        let fault = ops.new_dynamic_label();
+        faults.push((fault, last.start_pc));
+        dynasm!(ops
+            ; mov Rd(RESULT), last.start_pc as i32
+            ; cmp Rd(BUDGET), 0
+            ; jle => epilogue
+            ; sub Rd(BUDGET), last.instruction_count as i32
+        );
+        if !emit_ops(
+            &mut ops,
+            last,
+            &funcs,
+            epilogue,
+            fallthrough,
+            thumb,
+            body,
+            fault,
+            exchange.as_deref(),
+            native_div_call(last, thumb, options),
+            None,
+            &mut slots,
+            &mut memory_slows,
+        ) {
+            return None;
+        }
+        for (label, pc) in faults {
+            dynasm!(ops
+                ; => label
+                ; mov Rd(RESULT), pc as i32
+                ; jmp => epilogue
             );
         }
-        return None;
+    } else if fused_self_loop {
+        let branch_index = parts
+            .iter()
+            .position(|part| matches!(part.ops.last(), Some(IrOp::BranchConditional { .. })));
+        let guaranteed = branch_index.map_or(blocks.len(), |index| index + 1);
+        let total = blocks[..guaranteed]
+            .iter()
+            .map(|part| part.instruction_count)
+            .sum::<u32>();
+        let native_div_charge = if kind == TraceKind::NativeDiv {
+            native_div_call(blocks[0], thumb, options).map_or(0, |(_, charge)| charge)
+        } else {
+            0
+        };
+        let required = if let Some(shape) = call_loop_leaf_shape {
+            shape.iteration_charge * CALL_LOOP_LEAF_REPEATS as u32
+        } else if unrolled_call_selfloop {
+            blocks.iter().map(|part| part.instruction_count).sum()
+        } else {
+            total + native_div_charge
+        };
+        if hot_backedge_eligible {
+            hot_backedge = Some((block.start_pc, required, fast));
+        }
+        let cold = ops.new_dynamic_label();
+        dynasm!(ops
+            ; cmp Rd(BUDGET), required as i32
+            ; jg => fast
+            ; => cold
+            ; sub Rd(BUDGET), parts[0].instruction_count as i32
+        );
+        let cold_native_return = (kind == TraceKind::NativeDiv).then(|| ops.new_dynamic_label());
+        if !emit_ops(
+            &mut ops,
+            &parts[0],
+            &funcs,
+            epilogue,
+            cold_native_return.unwrap_or(fallthrough),
+            thumb,
+            body,
+            fault,
+            None,
+            native_div_call(&parts[0], thumb, options),
+            None,
+            &mut slots,
+            &mut memory_slows,
+        ) {
+            return None;
+        }
+        if let Some(label) = cold_native_return {
+            dynasm!(ops
+                ; => label
+                ; mov Rd(RESULT), blocks[1].start_pc as i32
+            );
+            emit_link_site(
+                &mut ops,
+                epilogue,
+                blocks[1].start_pc,
+                thumb,
+                block.start_pc,
+                body,
+                &mut slots,
+            );
+        } else {
+            let callee_pc = match blocks[0].ops.last() {
+                Some(IrOp::Jump {
+                    target: Value::Imm(pc),
+                }) => *pc,
+                _ => return None,
+            };
+            dynasm!(ops ; mov Rd(RESULT), callee_pc as i32);
+            emit_link_site(
+                &mut ops,
+                epilogue,
+                callee_pc,
+                thumb,
+                block.start_pc,
+                body,
+                &mut slots,
+            );
+        }
+        dynasm!(ops ; => fast);
+        if let Some(mut shape) = call_loop_leaf_shape {
+            shape.repeats = CALL_LOOP_LEAF_REPEATS;
+            if options.x64_call_loop_budget_limit {
+                emit_call_loop_budget_limit(&mut ops, shape, fallthrough, epilogue, cold);
+            } else {
+                emit_call_loop_leaf(&mut ops, shape, required, fallthrough, epilogue, cold);
+            }
+            custom_call_loop_emitted = true;
+        } else {
+            dynasm!(ops
+                ; sub Rd(BUDGET), if kind == TraceKind::NativeDiv {
+                    parts[0].instruction_count as i32
+                } else {
+                    total as i32
+                }
+            );
+            if call_lr_return_pc.is_some() {
+                parts[0].ops.pop();
+            }
+            let part_epilogue = if call_lr_return_pc.is_some() {
+                fast_epilogue
+            } else {
+                epilogue
+            };
+            for (index, part) in parts.iter_mut().enumerate() {
+                let part_fault = ops.new_dynamic_label();
+                let next = ops.new_dynamic_label();
+                call_part_faults.push((part_fault, blocks[index].start_pc));
+                if !emit_ops(
+                    &mut ops,
+                    part,
+                    &funcs,
+                    part_epilogue,
+                    next,
+                    thumb,
+                    body,
+                    part_fault,
+                    None,
+                    if kind == TraceKind::NativeDiv && index == 0 {
+                        native_div_call(part, thumb, options)
+                    } else {
+                        None
+                    },
+                    None,
+                    &mut slots,
+                    &mut memory_slows,
+                ) {
+                    return None;
+                }
+                dynasm!(ops ; => next);
+                if kind == TraceKind::NativeDiv && index == 0 {
+                    // A zero divisor leaves for the guest helper before this charge is reached.
+                    dynasm!(ops ; sub Rd(BUDGET), last.instruction_count as i32);
+                }
+                if branch_index == Some(index) {
+                    // The taken arm skips this suffix, so charge it only after the fallthrough reaches it.
+                    let unrolled = unrolled_call_selfloop;
+                    let suffix_count = if unrolled {
+                        blocks[index + 1..]
+                            .iter()
+                            .map(|part| part.instruction_count)
+                            .sum::<u32>()
+                    } else {
+                        last.instruction_count
+                    };
+                    let next_pc = if unrolled {
+                        blocks[index + 1].start_pc
+                    } else {
+                        last.start_pc
+                    };
+                    if unrolled {
+                        dynasm!(ops
+                            ; mov Rd(RESULT), next_pc as i32
+                        );
+                    } else {
+                        dynasm!(ops
+                            ; mov Rd(RESULT), next_pc as i32
+                            ; cmp Rd(BUDGET), 0
+                            ; jle => part_epilogue
+                        );
+                    }
+                    dynasm!(ops ; sub Rd(BUDGET), suffix_count as i32);
+                }
+            }
+            final_fault = ops.new_dynamic_label();
+            call_part_faults.push((final_fault, last.start_pc));
+        }
+    } else {
+        for (index, part) in parts.iter_mut().enumerate() {
+            let part_fault = ops.new_dynamic_label();
+            call_part_faults.push((part_fault, blocks[index].start_pc));
+            dynasm!(ops ; sub Rd(BUDGET), part.instruction_count as i32);
+            if !emit_ops(
+                &mut ops,
+                part,
+                &funcs,
+                epilogue,
+                fallthrough,
+                thumb,
+                body,
+                part_fault,
+                None,
+                None,
+                None,
+                &mut slots,
+                &mut memory_slows,
+            ) {
+                return None;
+            }
+            if matches!(blocks[index].ops.last(), Some(IrOp::JumpExchange { .. })) {
+                emit_set_pc(&mut ops, Value::Reg(14));
+            } else {
+                let target = match blocks[index].ops.last() {
+                    Some(IrOp::Jump {
+                        target: Value::Imm(pc),
+                    }) => *pc,
+                    _ => part.next_pc,
+                };
+                dynasm!(ops ; mov Rd(RESULT), target as i32);
+            }
+            dynasm!(ops
+                ; cmp Rd(BUDGET), 0
+                ; jle => epilogue
+            );
+        }
+        if matches!(
+            kind,
+            TraceKind::CallReturn | TraceKind::NativeDiv | TraceKind::JumpThrough
+        ) && blocks.len() > 1
+        {
+            final_fault = ops.new_dynamic_label();
+            call_part_faults.push((final_fault, last.start_pc));
+        }
+        dynasm!(ops ; sub Rd(BUDGET), last.instruction_count as i32);
+    }
+    if matches!(
+        kind,
+        TraceKind::CallReturn | TraceKind::NativeDiv | TraceKind::JumpThrough
+    ) && !custom_call_loop_emitted
+    {
+        let (exit_epilogue, exit_fallthrough) = if call_lr_return_pc.is_some() {
+            (fast_epilogue, fast_fallthrough)
+        } else {
+            (epilogue, fallthrough)
+        };
+        let native_div = native_div_call(last, thumb, options);
+        if !emit_ops(
+            &mut ops,
+            last,
+            &funcs,
+            exit_epilogue,
+            exit_fallthrough,
+            thumb,
+            body,
+            final_fault,
+            exchange.as_deref(),
+            native_div,
+            if fused_self_loop { hot_backedge } else { None },
+            &mut slots,
+            &mut memory_slows,
+        ) {
+            if jit_log() {
+                eprintln!(
+                    "jit: block {:#x} not compiled (emitter gave up: the flag representation cannot be maintained in-block, {} instructions)",
+                    block.start_pc, block.instruction_count
+                );
+            }
+            return None;
+        }
+    }
+    for (label, pc) in call_part_faults {
+        let exit = if call_lr_return_pc.is_some() {
+            fast_epilogue
+        } else {
+            epilogue
+        };
+        dynasm!(ops
+            ; => label
+            ; mov Rd(RESULT), pc as i32
+            ; jmp => exit
+        );
+    }
+    if let Some(return_pc) = call_lr_return_pc {
+        dynasm!(ops
+            ; => fast_fallthrough
+            ; mov DWORD [Rq(STATE) + reg_off(14)], return_pc as i32
+            ; jmp => fallthrough
+            ; => fast_epilogue
+            ; mov DWORD [Rq(STATE) + reg_off(14)], return_pc as i32
+            ; jmp => epilogue
+        );
     }
 
     // ---- The sequential exit: PC = next_pc, and leave a link slot for this edge ----
@@ -534,12 +1239,12 @@ pub fn compile<M: Memory>(
     // and when its condition fails it **does** fall through here, so trying to decide whether the code is dead invites errors.
     dynasm!(ops
         ; => fallthrough
-        ; mov Rd(RESULT), block.next_pc as i32
+        ; mov Rd(RESULT), last.next_pc as i32
     );
     emit_link_site(
         &mut ops,
         epilogue,
-        block.next_pc,
+        last.next_pc,
         thumb,
         block.start_pc,
         body,
@@ -549,11 +1254,16 @@ pub fn compile<M: Memory>(
     // ---- The access-fault exit ----
     // Stop and return with the "block start PC": a block keeps no per-instruction PC (dynarmic's convention),
     // while the real address and direction sit in `Memory::take_fault` for the driver to turn into an `AccessFault`.
-    dynasm!(ops
-        ; => fault
-        ; mov Rd(RESULT), block.start_pc as i32
-        ; jmp => epilogue
-    );
+    if matches!(
+        kind,
+        TraceKind::CallReturn | TraceKind::NativeDiv | TraceKind::JumpThrough
+    ) {
+        dynasm!(ops
+            ; => fault
+            ; mov Rd(RESULT), block.start_pc as i32
+            ; jmp => epilogue
+        );
+    }
 
     // ---- Epilogue ----
     dynasm!(ops ; => epilogue);
@@ -583,6 +1293,18 @@ pub fn compile<M: Memory>(
         ; ret
     );
 
+    // Slow paths must follow the terminator and epilogue; placing them inside emit_ops would bypass exchange returns.
+    for slow in memory_slows {
+        dynasm!(ops ; => slow.label);
+        match slow.kind {
+            MemorySlowKind::Read { function } => emit_call_read(&mut ops, function, slow.fault),
+            MemorySlowKind::Write { function, value } => {
+                emit_call_write(&mut ops, function, value, slow.fault)
+            }
+        }
+        dynasm!(ops ; jmp => slow.continuation);
+    }
+
     let code = ops.finalize().ok()?;
     let len = code.len();
     // Land at the position just requested from the arena (`next_address` and `commit` must agree on the address,
@@ -609,8 +1331,29 @@ pub fn compile<M: Memory>(
             block.entry_flags,
         );
     }
+    if jit_log_level() >= 2 && kind == TraceKind::JumpThrough {
+        eprintln!(
+            "jit: jump-through {:#x} -> {:#x}, {} bytes, charges {} + {}",
+            block.start_pc, last.start_pc, len, block.instruction_count, last.instruction_count,
+        );
+    }
+    if jit_log_level() >= 2 && kind == TraceKind::Dispatch {
+        let (index, targets) = dispatch.expect("dispatch trace metadata");
+        eprintln!(
+            "jit: dispatch {:#x} index r{index}, {} bytes, targets {:?}",
+            block.start_pc,
+            len,
+            targets
+                .iter()
+                .map(|target| (target.pc, target.charge, target.flags))
+                .collect::<Vec<_>>()
+        );
+    }
     // The code page's base is only known at the end: initialize every slot to "unlinked, back to this block's epilogue".
     let epilogue_addr = base as u64 + epilogue_off as u64;
+    if let Some(slot) = &exchange {
+        slot.entry.store(epilogue_addr, Ordering::Release);
+    }
     for slot in &mut slots {
         slot.stub = epilogue_addr;
         slot.target.store(epilogue_addr, Ordering::Relaxed);
@@ -678,6 +1421,114 @@ fn emit_link_site(
         ; jmp QWORD [Rq(T3)]
     );
     slots.push(slot);
+}
+
+fn emit_dispatch_flags(ops: &mut Asm, flags: X64DispatchFlags, compact: bool) {
+    match flags {
+        X64DispatchFlags::Inherit => {}
+        X64DispatchFlags::Compare { value, imm } => {
+            load_guest(ops, RESULT, value);
+            dynasm!(ops
+                ; sub Rd(RESULT), imm as i32
+                ; mov [Rq(STATE) + LAZY_RESULT_OFF], Rd(RESULT)
+            );
+            emit_descriptor_flags(ops, true, compact);
+        }
+        X64DispatchFlags::Test { value, imm } => {
+            emit_materialize_state(ops);
+            load_guest(ops, RESULT, value);
+            dynasm!(ops ; and Rd(RESULT), imm as i32);
+            emit_flags_logic(ops, CarryOut::Preserved);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dispatch(
+    ops: &mut Asm,
+    epilogue: dynasmrt::DynamicLabel,
+    fallback_pc: u32,
+    index: u8,
+    targets: &[X64DispatchTarget],
+    thumb: bool,
+    compact: bool,
+    slots: &mut Vec<Box<LinkSlot>>,
+) {
+    load_guest(ops, VAL_A, index);
+    let out_of_range = ops.new_dynamic_label();
+    let table = ops.new_dynamic_label();
+    let stubs: Vec<_> = (0..targets.len())
+        .map(|_| ops.new_dynamic_label())
+        .collect();
+    dynasm!(ops
+        ; cmp Rd(VAL_A), (targets.len() - 1) as i32
+        ; ja => out_of_range
+        ; lea Rq(T3), [=> table]
+        ; shl Rd(VAL_A), 3
+        ; add Rq(T3), Rq(VAL_A)
+        ; jmp QWORD [Rq(T3)]
+        ; => out_of_range
+        ; mov Rd(RESULT), fallback_pc as i32
+        ; jmp => epilogue
+        ; => table
+    );
+    for stub in &stubs {
+        dynasm!(ops ; .abs64 => *stub);
+    }
+    for (target, stub) in targets.iter().zip(stubs) {
+        let slot = Box::new(LinkSlot {
+            target: AtomicU64::new(0),
+            stub: 0,
+            target_pc: target.pc,
+            thumb,
+        });
+        let addr = slot.cell_ptr() as u64;
+        dynasm!(ops ; => stub);
+        emit_dispatch_flags(ops, target.flags, compact);
+        dynasm!(ops
+            ; mov Rd(RESULT), target.pc as i32
+            ; sub Rd(BUDGET), target.charge as i32
+            ; cmp Rd(BUDGET), 0
+            ; jle => epilogue
+            ; mov Rq(T3), QWORD addr as i64
+            ; jmp QWORD [Rq(T3)]
+        );
+        slots.push(slot);
+    }
+}
+
+/// Lowers one recognized unsigned-division call. The non-zero path is ABI-level rather than a full
+/// guest-state clone: r1..r3 may differ from the software helper, while r0, LR, CPSR, RAM and budget
+/// remain accounted for. A zero divisor takes the original static-call link unchanged.
+#[allow(clippy::too_many_arguments)]
+fn emit_native_div(
+    ops: &mut Asm,
+    epilogue: dynasmrt::DynamicLabel,
+    fallthrough: dynasmrt::DynamicLabel,
+    helper: u32,
+    charge: u32,
+    thumb: bool,
+    self_start_pc: u32,
+    body: dynasmrt::DynamicLabel,
+    slots: &mut Vec<Box<LinkSlot>>,
+) {
+    let software = ops.new_dynamic_label();
+    load_guest(ops, RESULT, 0);
+    load_guest(ops, VAL_A, 1);
+    dynasm!(ops
+        ; test Rd(VAL_A), Rd(VAL_A)
+        ; jz => software
+        ; xor Rd(T0), Rd(T0)
+        ; div Rd(VAL_A)
+    );
+    store_guest(ops, 0, RESULT);
+    dynasm!(ops
+        ; sub Rd(BUDGET), charge as i32
+        ; jmp => fallthrough
+        ; => software
+    );
+    emit_set_pc(ops, Value::Imm(helper));
+    emit_link_site(ops, epilogue, helper, thumb, self_start_pc, body, slots);
 }
 
 /// Whether the block calls memory callbacks, which decides whether `MEM` is saved and shadow space is made.
@@ -775,7 +1626,7 @@ enum FlagMode {
     /// capture once and let each later guard test it, an order of magnitude cheaper than packing the flags into a descriptor.
     /// Any use other than "a guard on the same condition" or "a full flag write" refuses compilation.
     ///
-    /// `in_t3` is set at capture; a C4.1 **branch** guard invalidates it at the merge point
+    /// `in_t3` is set at capture; a **branch** guard invalidates it at the merge point
     /// (the skipped path may have run code that destroys T3), while a cmov guard keeps it true throughout
     /// (there is no branch, so every path runs the same emitted sequence).
     Captured { cond: u32, in_t3: bool },
@@ -787,9 +1638,9 @@ fn captured_is(mode: FlagMode, cond: u32) -> bool {
 }
 
 /// Turns the current flags into a descriptor before an instruction that would destroy the x86 flags.
-fn ensure_saved(ops: &mut Asm, mode: &mut FlagMode) {
+fn ensure_saved(ops: &mut Asm, mode: &mut FlagMode, compact: bool) {
     if let FlagMode::X86 { sub_like } = *mode {
-        emit_descriptor_flags(ops, sub_like);
+        emit_descriptor_flags(ops, sub_like, compact);
         *mode = FlagMode::Descriptor;
     }
 }
@@ -814,11 +1665,11 @@ fn ensure_materialized(ops: &mut Asm, mode: &mut FlagMode) -> bool {
 ///
 /// When nothing reads the flags after this instruction, not even the descriptor is needed: declare [`FlagMode::Dead`]
 /// and liveness will prove that later guards or materializations "cannot happen".
-fn save_or_kill(ops: &mut Asm, mode: &mut FlagMode, dead_after: bool) {
+fn save_or_kill(ops: &mut Asm, mode: &mut FlagMode, dead_after: bool, compact: bool) {
     if dead_after {
         *mode = FlagMode::Dead;
     } else {
-        ensure_saved(ops, mode);
+        ensure_saved(ops, mode, compact);
     }
 }
 
@@ -1049,7 +1900,7 @@ fn cond_capturable(cond: u32, sub_like: bool) -> bool {
     !matches!(cond, 0x8 | 0x9) || sub_like
 }
 
-/// Emits a guard region as "compute unconditionally, commit with `cmov`" (C4.2).
+/// Emits a guard region as "compute unconditionally, commit with `cmov`".
 ///
 /// Where the condition comes from: under `X86` it is captured with `setcc` first, which must happen **before** computing the values,
 /// because computing them (shifted operands especially) destroys the x86 flags; under `Captured` the condition already sits in
@@ -1126,7 +1977,7 @@ fn emit_cmov_region(
 ) {
     // The condition is usable straight from T3 (a register test, one cycle, no memory):
     // true right after a capture, and a preceding cmov region keeps it true (see `Captured::in_t3`).
-    // Only a Captured that came through a C4.1 branch guard degrades to reading the memory byte.
+    // Only a Captured value that came through a branch guard degrades to reading the memory byte.
     //
     // Negate right after capturing (0/1 -> 0/-1): T3 goes from a "condition byte" to a **mask**, which the feedback form
     // of committing (see `maskable_write`) uses for the bitwise and; the non-feedback form still does
@@ -1214,6 +2065,457 @@ fn emit_cmov_region(
     };
 }
 
+fn shift_xor_leaf(block: &BasicBlock, index: usize) -> Option<(u8, u8, u32)> {
+    let [first, second, third, fourth] = block.ops.get(index..index + 4)? else {
+        return None;
+    };
+    let IrOp::Alu {
+        op: AluOp::Mov,
+        dst: Some(tmp),
+        a:
+            Value::Shifted {
+                reg: value,
+                shift: ShiftType::Lsr,
+                by: Shifter::Imm(3),
+            },
+        b: None,
+        set_flags: false,
+    } = first
+    else {
+        return None;
+    };
+    let IrOp::Alu {
+        op: AluOp::Eor,
+        dst: Some(dst),
+        a: Value::Reg(tmp_arg),
+        b:
+            Some(Value::Shifted {
+                reg,
+                shift: ShiftType::Lsl,
+                by: Shifter::Imm(1),
+            }),
+        set_flags: false,
+    } = second
+    else {
+        return None;
+    };
+    let IrOp::Alu {
+        op: AluOp::Eor,
+        dst: Some(dst2),
+        a: Value::Reg(value2),
+        b: Some(third_operand),
+        set_flags: false,
+    } = third
+    else {
+        return None;
+    };
+    let first_imm = match third_operand {
+        Value::Imm(value) | Value::ImmC { value, .. } => *value,
+        _ => return None,
+    };
+    let IrOp::Alu {
+        op: AluOp::Eor,
+        dst: Some(dst3),
+        a: Value::Reg(value3),
+        b: Some(fourth_operand),
+        set_flags: false,
+    } = fourth
+    else {
+        return None;
+    };
+    let second_imm = match fourth_operand {
+        Value::Imm(value) | Value::ImmC { value, .. } => *value,
+        _ => return None,
+    };
+    if *tmp == *value
+        || *tmp == 15
+        || *value == 15
+        || *tmp_arg != *tmp
+        || *reg != *value
+        || *dst != *value
+        || *dst2 != *value
+        || *dst3 != *value
+        || *value2 != *value
+        || *value3 != *value
+    {
+        return None;
+    }
+    Some((*value, *tmp, first_imm ^ second_imm))
+}
+
+const MAX_CALL_LOOP_LEAF_INSNS: u32 = 16;
+const CALL_LOOP_LEAF_REPEATS: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+struct CallLoopLeaf {
+    acc: u8,
+    index: u8,
+    bound: u8,
+    tmp: u8,
+    immediate: u32,
+    repeats: usize,
+    iteration_charge: u32,
+    call_pc: u32,
+    return_pc: u32,
+}
+
+fn is_lsl_zero(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Shifted {
+            shift: ShiftType::Lsl,
+            by: Shifter::Imm(0),
+            ..
+        }
+    )
+}
+
+fn call_loop_leaf(blocks: &[&BasicBlock]) -> Option<CallLoopLeaf> {
+    if blocks.len() != 3 && blocks.len() != 6 {
+        return None;
+    }
+    let repeats = blocks.len() / 3;
+    let first = &blocks[0].ops;
+    let [
+        IrOp::Alu {
+            op: AluOp::Add,
+            dst: Some(acc),
+            a: Value::Reg(acc_arg),
+            b: Some(index_arg),
+            set_flags: false,
+        },
+        IrOp::Alu {
+            op: AluOp::Add,
+            dst: Some(index),
+            a: Value::Reg(index_arg2),
+            b: Some(Value::Imm(1)),
+            set_flags: false,
+        },
+        IrOp::Alu {
+            op: AluOp::Mov,
+            dst: Some(14),
+            a: Value::Imm(return_pc),
+            b: None,
+            set_flags: false,
+        },
+        IrOp::Jump {
+            target: Value::Imm(callee),
+        },
+    ] = first.as_slice()
+    else {
+        return None;
+    };
+    if acc != acc_arg
+        || index != index_arg2
+        || !(matches!(index_arg, Value::Reg(reg) if *reg == *index) || is_lsl_zero(index_arg))
+    {
+        return None;
+    }
+    let call_pc = blocks[0].start_pc;
+    if *callee != blocks[1].start_pc {
+        return None;
+    }
+    let exit_pc = blocks[blocks.len() - 1].next_pc;
+    let mut shape = None;
+    let mut iteration_charge = 0;
+    for repeat in 0..repeats {
+        let a = blocks[repeat * 3];
+        let b = blocks[repeat * 3 + 1];
+        let c = blocks[repeat * 3 + 2];
+        if a.start_pc != call_pc
+            || a.ops.len() != 4
+            || b.ops.len() != 5
+            || !matches!(
+                b.ops.last(),
+                Some(IrOp::JumpExchange {
+                    target: Value::Reg(14)
+                })
+            )
+            || c.ops.len() != 2
+        {
+            return None;
+        }
+        if repeat != 0
+            && (a.ops.as_slice() != first.as_slice()
+                || b.ops != blocks[1].ops
+                || c.ops.first() != blocks[2].ops.first())
+        {
+            return None;
+        }
+        let (leaf_acc, tmp, immediate) = shift_xor_leaf(b, 0)?;
+        if leaf_acc != *acc {
+            return None;
+        }
+        let Some(IrOp::Alu {
+            op: AluOp::Cmp,
+            dst: None,
+            a: Value::Reg(bound),
+            b: Some(cmp_index),
+            set_flags: true,
+        }) = c.ops.first()
+        else {
+            return None;
+        };
+        if !(matches!(cmp_index, Value::Reg(reg) if *reg == *index) || is_lsl_zero(cmp_index)) {
+            return None;
+        }
+        let Some(IrOp::BranchConditional { cond, target }) = c.ops.last() else {
+            return None;
+        };
+        if repeat + 1 == repeats {
+            if *cond != 1 || !matches!(target, Value::Imm(pc) if *pc == call_pc) {
+                return None;
+            }
+        } else if *cond != 0
+            || !matches!(target, Value::Imm(pc) if *pc == exit_pc)
+            || c.next_pc != call_pc
+        {
+            return None;
+        }
+        if repeat == 0 {
+            iteration_charge = a.instruction_count + b.instruction_count + c.instruction_count;
+            shape = Some(CallLoopLeaf {
+                acc: *acc,
+                index: *index,
+                bound: *bound,
+                tmp,
+                immediate,
+                repeats,
+                iteration_charge,
+                call_pc,
+                return_pc: *return_pc,
+            });
+        } else if a.instruction_count + b.instruction_count + c.instruction_count
+            != iteration_charge
+        {
+            return None;
+        }
+    }
+    let shape = shape?;
+    if iteration_charge > MAX_CALL_LOOP_LEAF_INSNS
+        || blocks
+            .iter()
+            .any(|block| block.ops.iter().any(crate::ir::facts::may_fault))
+        || [shape.acc, shape.index, shape.bound, shape.tmp]
+            .iter()
+            .any(|reg| matches!(reg, 13..=15))
+        || shape.acc == shape.index
+        || shape.acc == shape.bound
+        || shape.index == shape.bound
+        || shape.acc == shape.tmp
+        || shape.index == shape.tmp
+        || shape.bound == shape.tmp
+    {
+        return None;
+    }
+    Some(shape)
+}
+
+fn emit_call_loop_flags(ops: &mut Asm, sub_like: bool) {
+    dynasm!(ops ; mov DWORD [Rq(STATE) + LAZY_FLAGS_OFF], 0);
+    emit_flags_arith(ops, sub_like);
+}
+
+fn emit_call_loop_step(ops: &mut Asm, immediate: u32) {
+    const ACC: u8 = VAL_A;
+    const INDEX: u8 = VAL_B;
+    const TMP: u8 = T3;
+
+    dynasm!(ops
+        ; add Rd(ACC), Rd(INDEX)
+        ; add Rd(INDEX), 1
+        ; mov Rd(TMP), Rd(ACC)
+        ; shr Rd(TMP), 3
+        ; lea Rd(T1), [Rq(ACC) + Rq(ACC)]
+        ; xor Rd(T1), immediate as i32
+        ; xor Rd(T1), Rd(TMP)
+        ; mov Rd(ACC), Rd(T1)
+    );
+}
+
+fn emit_call_loop_leaf(
+    ops: &mut Asm,
+    shape: CallLoopLeaf,
+    required: u32,
+    normal_exit: dynasmrt::DynamicLabel,
+    budget_exit: dynasmrt::DynamicLabel,
+    cold: dynasmrt::DynamicLabel,
+) {
+    const ACC: u8 = VAL_A;
+    const INDEX: u8 = VAL_B;
+    const BOUND: u8 = T2;
+    const TMP: u8 = T3;
+
+    load_guest(ops, ACC, shape.acc);
+    load_guest(ops, INDEX, shape.index);
+    load_guest(ops, BOUND, shape.bound);
+    dynasm!(ops
+        ; cmp Rd(BOUND), Rd(INDEX)
+        ; jb => cold
+    );
+    let body = ops.new_dynamic_label();
+    let recheck = ops.new_dynamic_label();
+    let refunds = (0..shape.repeats - 1)
+        .map(|_| ops.new_dynamic_label())
+        .collect::<Vec<_>>();
+    let normal = ops.new_dynamic_label();
+    let normal_store = ops.new_dynamic_label();
+    let budget_store = ops.new_dynamic_label();
+    dynasm!(ops
+        ; => body
+        ; sub Rd(BUDGET), required as i32
+    );
+    // `repeat` decides the last iteration's shape as well as indexing `refunds`, so it is not a
+    // plain "iterate the collection" loop.
+    #[allow(clippy::needless_range_loop)]
+    for repeat in 0..shape.repeats {
+        emit_call_loop_step(ops, shape.immediate);
+        dynasm!(ops ; cmp Rd(BOUND), Rd(INDEX));
+        if repeat + 1 == shape.repeats {
+            dynasm!(ops
+                ; jne => recheck
+                ; jmp => normal
+            );
+        } else {
+            dynasm!(ops ; je => refunds[repeat]);
+        }
+    }
+    dynasm!(ops
+        ; => recheck
+        ; cmp Rd(BUDGET), required as i32
+        ; jg => body
+        ; mov Rd(RESULT), Rd(BOUND)
+        ; sub Rd(RESULT), Rd(INDEX)
+    );
+    store_guest(ops, shape.acc, ACC);
+    store_guest(ops, shape.index, INDEX);
+    store_guest(ops, shape.tmp, TMP);
+    emit_call_loop_flags(ops, true);
+    dynasm!(ops ; jmp => budget_store);
+    for (repeat, label) in refunds.into_iter().enumerate() {
+        dynasm!(ops
+            ; => label
+            ; mov Rd(RESULT), Rd(BOUND)
+            ; sub Rd(RESULT), Rd(INDEX)
+        );
+        store_guest(ops, shape.acc, ACC);
+        store_guest(ops, shape.index, INDEX);
+        store_guest(ops, shape.tmp, TMP);
+        emit_call_loop_flags(ops, true);
+        let refund = shape.iteration_charge * (shape.repeats - 1 - repeat) as u32;
+        dynasm!(ops
+            ; add Rd(BUDGET), refund as i32
+            ; jmp => normal_store
+        );
+    }
+    dynasm!(ops
+        ; => normal
+        ; xor Rd(RESULT), Rd(RESULT)
+        ; stc
+    );
+    store_guest(ops, shape.acc, ACC);
+    store_guest(ops, shape.index, INDEX);
+    store_guest(ops, shape.tmp, TMP);
+    emit_call_loop_flags(ops, false);
+    dynasm!(ops ; => normal_store);
+    dynasm!(ops ; mov Rd(RESULT), shape.return_pc as i32);
+    store_guest(ops, 14, RESULT);
+    dynasm!(ops
+        ; jmp => normal_exit
+        ; => budget_store
+        ; mov Rd(RESULT), shape.return_pc as i32
+    );
+    store_guest(ops, 14, RESULT);
+    dynasm!(ops
+        ; mov Rd(RESULT), shape.call_pc as i32
+        ; jmp => budget_exit
+    );
+}
+
+fn emit_call_loop_budget_limit(
+    ops: &mut Asm,
+    shape: CallLoopLeaf,
+    normal_exit: dynasmrt::DynamicLabel,
+    budget_exit: dynasmrt::DynamicLabel,
+    cold: dynasmrt::DynamicLabel,
+) {
+    const ACC: u8 = VAL_A;
+    const INDEX: u8 = VAL_B;
+    const BOUND: u8 = T2;
+    const TMP: u8 = T3;
+    const LIMIT: u8 = T0;
+
+    load_guest(ops, ACC, shape.acc);
+    load_guest(ops, INDEX, shape.index);
+    load_guest(ops, BOUND, shape.bound);
+    dynasm!(ops
+        ; cmp Rd(BOUND), Rd(INDEX)
+        ; jbe => cold
+        ; test Rq(BUDGET), Rq(BUDGET)
+        ; jle => cold
+        ; mov Rd(TMP), Rd(BOUND)
+        ; sub Rd(TMP), Rd(INDEX)
+        ; mov Rq(RESULT), Rq(BUDGET)
+        ; xor Rd(LIMIT), Rd(LIMIT)
+        ; mov Rq(T1), shape.iteration_charge as i32
+        ; div Rq(T1)
+        ; cmp Rq(TMP), Rq(RESULT)
+        ; cmovb Rq(RESULT), Rq(TMP)
+        ; test Rq(RESULT), Rq(RESULT)
+        ; jz => cold
+        ; lea Rd(LIMIT), [Rq(INDEX) + Rq(RESULT)]
+        ; imul Rq(T1), Rq(RESULT), shape.iteration_charge as i32
+        ; sub Rq(BUDGET), Rq(T1)
+    );
+    let body = ops.new_dynamic_label();
+    let normal = ops.new_dynamic_label();
+    let budget = ops.new_dynamic_label();
+    while !ops.offset().0.is_multiple_of(16) {
+        dynasm!(ops ; nop);
+    }
+    dynasm!(ops
+        ; => body
+        ; add Rd(ACC), Rd(INDEX)
+        ; add Rd(INDEX), 1
+        ; mov Rd(TMP), Rd(ACC)
+        ; shr Rd(TMP), 3
+        ; shl Rd(ACC), 1
+        ; xor Rd(ACC), Rd(TMP)
+        ; xor Rd(ACC), shape.immediate as i32
+        ; cmp Rd(INDEX), Rd(LIMIT)
+        ; jne => body
+        ; cmp Rd(INDEX), Rd(BOUND)
+        ; je => normal
+        ; => budget
+        ; mov Rd(RESULT), Rd(BOUND)
+        ; sub Rd(RESULT), Rd(INDEX)
+    );
+    store_guest(ops, shape.acc, ACC);
+    store_guest(ops, shape.index, INDEX);
+    store_guest(ops, shape.tmp, TMP);
+    emit_call_loop_flags(ops, true);
+    dynasm!(ops
+        ; mov Rd(RESULT), shape.return_pc as i32
+    );
+    store_guest(ops, 14, RESULT);
+    dynasm!(ops
+        ; mov Rd(RESULT), shape.call_pc as i32
+        ; jmp => budget_exit
+        ; => normal
+        ; xor Rd(RESULT), Rd(RESULT)
+        ; stc
+    );
+    store_guest(ops, shape.acc, ACC);
+    store_guest(ops, shape.index, INDEX);
+    store_guest(ops, shape.tmp, TMP);
+    emit_call_loop_flags(ops, false);
+    dynasm!(ops
+        ; mov Rd(RESULT), shape.return_pc as i32
+    );
+    store_guest(ops, 14, RESULT);
+    dynasm!(ops ; jmp => normal_exit);
+}
+
 /// Emits every operation in the block. `false` means an operation could not be encoded and compilation should be abandoned.
 #[allow(clippy::too_many_arguments)]
 fn emit_ops(
@@ -1226,7 +2528,10 @@ fn emit_ops(
     body: dynasmrt::DynamicLabel,
     fault: dynasmrt::DynamicLabel,
     exchange: Option<&ExchangeSlot>,
+    native_div: Option<(u32, u32)>,
+    hot_backedge: Option<(u32, u32, dynasmrt::DynamicLabel)>,
     slots: &mut Vec<Box<LinkSlot>>,
+    memory_slows: &mut Vec<MemorySlow>,
 ) -> bool {
     if block.entry_flags == EntryFlags::NeedsMaterialized {
         emit_materialize_state(ops);
@@ -1259,6 +2564,30 @@ fn emit_ops(
             pending.pop();
         }
 
+        if let Some((value, tmp, immediate)) = funcs
+            .shift_xor_leaf
+            .then(|| shift_xor_leaf(block, index))
+            .flatten()
+        {
+            save_or_kill(
+                ops,
+                &mut mode,
+                block.flags_dead_at(index + 1),
+                funcs.compact_flag_descriptors,
+            );
+            load_guest(ops, RESULT, value);
+            dynasm!(ops ; shr Rd(RESULT), 3);
+            store_guest(ops, tmp, RESULT);
+            load_guest(ops, T0, value);
+            dynasm!(ops
+                ; lea Rd(T1), [Rq(T0) + Rq(T0)]
+                ; xor Rd(RESULT), Rd(T1)
+                ; xor Rd(RESULT), immediate as i32
+            );
+            store_guest(ops, value, RESULT);
+            index += 4;
+            continue;
+        }
         let op = block.ops[index];
         // Whether the flags are unread after this operation: if so, even preserving them is wasted work
         let dead_after = block.flags_dead_at(index + 1);
@@ -1267,10 +2596,10 @@ fn emit_ops(
             IrOp::Cond { cond, skip } => {
                 let end = index + 1 + skip as usize;
 
-                // C4.2: branchless. When a guard region holds only ALUs that write a register and leave the flags alone,
+                // Branchless guard: when a guard region holds only ALUs that write a register and leave the flags alone,
                 // "skip a stretch" becomes "compute unconditionally, commit with cmov" — no misprediction,
                 // and one captured condition can feed any number of commits. Under X86 the chain must first be confirmed to be
-                // consumed by same-condition guards (the same admission line as the C4.1 capture).
+                // consumed by same-condition guards, matching branch-guard capture admission.
                 let cmov_writes = match mode {
                     FlagMode::X86 { sub_like }
                         if cond_capturable(cond, sub_like)
@@ -1394,7 +2723,7 @@ fn emit_ops(
                         return false;
                     }
                 } else if !keep_flags && !set_flags && alu_clobbers_x86(op, a, b) {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_alu(ops, op, dst, a, b, set_flags, use_lazy, keep_flags);
                 if set_flags {
@@ -1420,7 +2749,7 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_mul(ops, dst, a, b, accumulate, set_flags);
                 if set_flags {
@@ -1441,7 +2770,7 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_mul_long(ops, lo, hi, a, b, signed, accumulate, set_flags);
                 if set_flags {
@@ -1449,7 +2778,7 @@ fn emit_ops(
                 }
             }
             IrOp::Clz { dst, src } => {
-                save_or_kill(ops, &mut mode, dead_after);
+                save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 emit_clz(ops, dst, src);
             }
             IrOp::ReadStatus { dst, spsr } => {
@@ -1484,10 +2813,19 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_load(
-                    ops, funcs, fault, dst, address, size, signed, pre_index, writeback,
+                    ops,
+                    funcs,
+                    fault,
+                    dst,
+                    address,
+                    size,
+                    signed,
+                    pre_index,
+                    writeback,
+                    memory_slows,
                 );
             }
             IrOp::Store {
@@ -1502,9 +2840,19 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
-                emit_store(ops, funcs, fault, src, address, size, pre_index, writeback);
+                emit_store(
+                    ops,
+                    funcs,
+                    fault,
+                    src,
+                    address,
+                    size,
+                    pre_index,
+                    writeback,
+                    memory_slows,
+                );
             }
             IrOp::LoadMultiple {
                 base,
@@ -1513,7 +2861,7 @@ fn emit_ops(
                 pre_index,
                 writeback,
             } => {
-                save_or_kill(ops, &mut mode, dead_after);
+                save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 emit_load_multiple(ops, funcs, fault, base, regs, add, pre_index, writeback);
             }
             IrOp::LoadDouble {
@@ -1527,7 +2875,7 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_load_double(ops, funcs, fault, rt, address, pre_index, writeback);
             }
@@ -1542,7 +2890,7 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_store_double(ops, funcs, fault, rt, address, pre_index, writeback);
             }
@@ -1557,7 +2905,7 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_swap(ops, funcs, fault, dst, src, address, byte);
             }
@@ -1578,7 +2926,7 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_mul_half(ops, dst, addend, a, b, a_high, b_high, long, set_flags);
                 if set_flags {
@@ -1598,7 +2946,7 @@ fn emit_ops(
                         return false;
                     }
                 } else {
-                    save_or_kill(ops, &mut mode, dead_after);
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 }
                 emit_mul_word_half(ops, dst, addend, a, b, b_high, set_flags);
                 if set_flags {
@@ -1612,63 +2960,82 @@ fn emit_ops(
                 pre_index,
                 writeback,
             } => {
-                save_or_kill(ops, &mut mode, dead_after);
+                save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 emit_store_multiple(ops, funcs, fault, base, regs, add, pre_index, writeback);
             }
             IrOp::Jump { target } => {
-                save_or_kill(ops, &mut mode, dead_after);
-                emit_set_pc(ops, target);
-                match target {
-                    // Only a static target can be linked; a dynamic one (`mov pc, lr`, `ldr pc, [...]`) has to go back to the driver
-                    Value::Imm(pc) => {
-                        emit_link_site(ops, epilogue, pc, thumb, block.start_pc, body, slots)
-                    }
-                    // A dynamic target is `BranchWritePC` (`MOV pc, Rm` before ARMv7), so the low bits
-                    // go before it becomes PC — the interpreter does the same in
-                    // `ArmState::branch_target`, and the two have to agree or a run differs from a
-                    // replayed one. A static target comes from a branch encoding and is aligned
-                    // already, which is why the linked path above needs no mask and pays nothing.
-                    _ => {
-                        if thumb {
-                            dynasm!(ops ; and Rd(RESULT), !1 ; jmp => epilogue);
-                        } else {
-                            dynasm!(ops ; and Rd(RESULT), !3 ; jmp => epilogue);
+                if let Some((helper, charge)) = native_div {
+                    ensure_saved(ops, &mut mode, funcs.compact_flag_descriptors);
+                    emit_native_div(
+                        ops,
+                        epilogue,
+                        fallthrough,
+                        helper,
+                        charge,
+                        thumb,
+                        block.start_pc,
+                        body,
+                        slots,
+                    );
+                } else {
+                    save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
+                    emit_set_pc(ops, target);
+                    match target {
+                        // Only a static target can be linked; a dynamic one (`mov pc, lr`, `ldr pc, [...]`) has to go back to the driver
+                        Value::Imm(pc) => {
+                            emit_link_site(ops, epilogue, pc, thumb, block.start_pc, body, slots)
+                        }
+                        // A dynamic target is `BranchWritePC` (`MOV pc, Rm` before ARMv7), so the low bits
+                        // go before it becomes PC — the interpreter does the same in
+                        // `ArmState::branch_target`, and the two have to agree or a run differs from a
+                        // replayed one. A static target comes from a branch encoding and is aligned
+                        // already, which is why the linked path above needs no mask and pays nothing.
+                        _ => {
+                            if thumb {
+                                dynasm!(ops ; and Rd(RESULT), !1 ; jmp => epilogue);
+                            } else {
+                                dynasm!(ops ; and Rd(RESULT), !3 ; jmp => epilogue);
+                            }
                         }
                     }
                 }
             }
             IrOp::JumpExchange { target } => {
-                save_or_kill(ops, &mut mode, dead_after);
+                save_or_kill(ops, &mut mode, dead_after, funcs.compact_flag_descriptors);
                 emit_value(ops, target, RESULT, false);
-                // PC = target & !1, T bit = target & 1
+                // PC = target & !1, T bit = target & 1. Keep the original target in RESULT until the
+                // cache lookup: its bit 0 is part of the key, so ARM and Thumb at one PC cannot alias.
                 dynasm!(ops
                     ; mov Rd(T2), Rd(RESULT)
                     ; and Rd(T2), 1
                     ; shl Rd(T2), 5
                     ; and Rd(CPSR), !0x20
                     ; or Rd(CPSR), Rd(T2)
-                    ; and Rd(RESULT), !1
                 );
                 // Monomorphic inline cache: when the target matches the last one, jump straight into the **target's body**, skipping prologue and epilogue.
                 // On a hit the register caches, STATE, CPSR and BUDGET are all still warm, exactly as at the landing point of a static link
                 // (`body` exists precisely to be jumped into this way). A miss goes to the epilogue,
-                // and the driver translates or compiles and then writes (pc, body) into the slot.
+                // and the driver translates or compiles and then writes (pc, ISA, body) into the slot.
                 let slot = exchange
                     .expect("a JumpExchange implies an exchange slot")
                     .cell_ptr() as u64;
+                let miss = ops.new_dynamic_label();
                 dynasm!(ops
                     ; mov Rq(T3), QWORD slot as i64
                     ; cmp Rd(RESULT), DWORD [Rq(T3)]
-                    ; jne => epilogue
+                    ; jne => miss
                     ; cmp Rd(BUDGET), 0
-                    ; jle => epilogue
+                    ; jle => miss
                     ; jmp QWORD [Rq(T3) + 8]
+                    ; => miss
+                    ; and Rd(RESULT), !1
+                    ; jmp => epilogue
                 );
             }
             IrOp::BranchConditional { cond, target } => {
                 let taken = ops.new_dynamic_label();
                 // The self-loop cold path needs sub_like to build the descriptor (the taken rebuild is outside the match)
-                let mut x86_sub_like: Option<bool> = None;
+                let mut self_loop_taken = false;
                 match mode {
                     FlagMode::X86 { sub_like } => {
                         if capture_condition_x86(ops, cond, sub_like) {
@@ -1679,16 +3046,21 @@ fn emit_ops(
                             //   2. budget exhaustion on the taken path (back to the driver through the epilogue, which wants it materialized)
                             // A hot iteration saves about ten instructions and two memory writes.
                             // The store has to happen before set_pc, which overwrites RESULT.
-                            let self_loop = matches!(target, Value::Imm(pc) if pc == block.start_pc)
-                                && block.entry_flags == EntryFlags::Discards;
+                            let self_loop = matches!(target, Value::Imm(pc) if
+                                (pc == block.start_pc && block.entry_flags == EntryFlags::Discards)
+                                    || hot_backedge.is_some_and(|(backedge, _, _)| backedge == pc));
                             if self_loop {
                                 // Self-loop: both `test` and `cmp` destroy the x86 flags (TEST clears
                                 // CF and OF), so C and V have to be copied into
                                 // the two bytes T0 and T1 beforehand (setcc leaves the flags alone). The hot path therefore costs
                                 // only two setccs instead of a whole descriptor.
-                                dynasm!(ops ; setc Rb(T0) ; seto Rb(T1));
+                                if sub_like {
+                                    dynasm!(ops ; setnc Rb(T0) ; seto Rb(T1));
+                                } else {
+                                    dynasm!(ops ; setc Rb(T0) ; seto Rb(T1));
+                                }
                             } else {
-                                ensure_saved(ops, &mut mode);
+                                ensure_saved(ops, &mut mode, funcs.compact_flag_descriptors);
                             }
                             dynasm!(ops
                                 ; test Rb(T3), Rb(T3)
@@ -1697,9 +3069,14 @@ fn emit_ops(
                             if self_loop {
                                 // Sequential exit: the x86 flags have been overwritten by the test, so only the captured
                                 // C and V can rebuild the descriptor.
-                                emit_descriptor_captured(ops, sub_like);
-                                mode = FlagMode::Descriptor;
-                                x86_sub_like = Some(sub_like);
+                                emit_descriptor_captured(ops);
+                                if hot_backedge.is_some() {
+                                    emit_materialize_state(ops);
+                                    mode = FlagMode::Materialized;
+                                } else {
+                                    mode = FlagMode::Descriptor;
+                                }
+                                self_loop_taken = true;
                             }
                         } else {
                             if !ensure_materialized(ops, &mut mode) {
@@ -1718,28 +3095,42 @@ fn emit_ops(
                 // The self-loop taken path: test the budget first, and with budget left go back to the body for free (no store,
                 // no PC write, since the body recomputes everything); only on exhaustion does it store, set_pc and return.
                 // Non-self-loops take the original path.
-                if let Some(sub_like) = x86_sub_like {
-                    dynasm!(ops
-                        ; cmp Rd(BUDGET), 0
-                        ; jg => body
-                    );
-                    // Cold path: the budget is exhausted, so build the descriptor before returning to the driver (RESULT has not yet been
-                    // overwritten by set_pc). ensure_saved cannot be used here: at compile time the mode has already moved to
-                    // Descriptor in the fallthrough arm and would be a no-op; neither can emit_descriptor_flags be used,
-                    // because the cmp above has already replaced CF and OF with the budget
-                    // flags (this once wrote C as the inverse borrow flag; see tests/selfloop_review).
-                    // (when a failed capture leaves the Materialized mode, CPSR is already correct, so the cold path
-                    //   neither needs nor should write a descriptor.)
-                    emit_descriptor_captured(ops, sub_like);
-                    emit_set_pc(ops, target);
-                    dynasm!(ops ; jmp => epilogue);
+                if self_loop_taken {
+                    if let Some((pc, required, fast)) = hot_backedge {
+                        dynasm!(ops
+                            ; cmp Rd(BUDGET), required as i32
+                            ; jg => fast
+                        );
+                        emit_descriptor_captured(ops);
+                        emit_materialize_state(ops);
+                        emit_set_pc(ops, Value::Imm(pc));
+                        dynasm!(ops ; jmp => epilogue);
+                    } else {
+                        dynasm!(ops
+                            ; cmp Rd(BUDGET), 0
+                            ; jg => body
+                        );
+                        // Cold path: the budget is exhausted, so build the descriptor before returning to the driver (RESULT has not yet been
+                        // overwritten by set_pc). ensure_saved cannot be used here: at compile time the mode has already moved to
+                        // Descriptor in the fallthrough arm and would be a no-op; neither can emit_descriptor_flags be used,
+                        // because the cmp above has already replaced CF and OF with the budget
+                        // flags (this once wrote C as the inverse borrow flag; see tests/selfloop_review).
+                        // (when a failed capture leaves the Materialized mode, CPSR is already correct, so the cold path
+                        //   neither needs nor should write a descriptor.)
+                        emit_descriptor_captured(ops);
+                        emit_set_pc(ops, target);
+                        dynasm!(ops ; jmp => epilogue);
+                    }
                 } else {
-                    emit_set_pc(ops, target);
                     match target {
                         Value::Imm(pc) => {
-                            emit_link_site(ops, epilogue, pc, thumb, block.start_pc, body, slots)
+                            emit_set_pc(ops, target);
+                            emit_link_site(ops, epilogue, pc, thumb, block.start_pc, body, slots);
                         }
-                        _ => dynasm!(ops ; jmp => epilogue),
+                        _ => {
+                            emit_set_pc(ops, target);
+                            dynasm!(ops ; jmp => epilogue);
+                        }
                     }
                 }
             }
@@ -1748,7 +3139,7 @@ fn emit_ops(
             // Deferred flags become a descriptor first (if they are in x86) — an SVC touches no memory, so there is no ensure_saved
             // to fall back on, unlike the fault exit, which is safe by construction.
             IrOp::Swi { imm } | IrOp::Breakpoint { imm } => {
-                ensure_saved(ops, &mut mode);
+                ensure_saved(ops, &mut mode, funcs.compact_flag_descriptors);
                 let marker = (1u32 << 31)
                     | (u32::from(matches!(op, IrOp::Breakpoint { .. })) << 30)
                     | (imm & 0x00FF_FFFF);
@@ -1778,7 +3169,7 @@ fn emit_ops(
 
     // Sequential exit: if the flags are still in x86, turn them into a descriptor for the next block or a materialization
     if let FlagMode::X86 { sub_like } = mode {
-        emit_descriptor_flags(ops, sub_like);
+        emit_descriptor_flags(ops, sub_like, funcs.compact_flag_descriptors);
     }
     true
 }
@@ -2361,16 +3752,20 @@ fn emit_lazy_result_store(ops: &mut Asm) {
 }
 
 /// Completes the deferred descriptor from the x86 flags just produced (the result is already in state.lazy.result).
-fn emit_descriptor_flags(ops: &mut Asm, sub_like: bool) {
+fn emit_descriptor_flags(ops: &mut Asm, sub_like: bool, compact: bool) {
+    if compact && sub_like {
+        dynasm!(ops ; setnc Rb(T0));
+    } else {
+        dynasm!(ops ; setc Rb(T0));
+    }
     dynasm!(ops
-        ; setc Rb(T0)
         ; seto Rb(T1)
         ; movzx Rd(T0), Rb(T0)
         ; movzx Rd(T1), Rb(T1)
         ; shl Rd(T1), 1
         ; or Rd(T0), Rd(T1)
     );
-    if sub_like {
+    if sub_like && !compact {
         dynasm!(ops ; xor Rd(T0), 1);
     }
     dynasm!(ops
@@ -2383,17 +3778,12 @@ fn emit_descriptor_flags(ops: &mut Asm, sub_like: bool) {
 ///
 /// Unlike [`emit_descriptor_flags`] this reads no current x86 flag: it serves the case where "the flags would be overwritten
 /// by an instruction in between (`test`/`cmp`) but C and V have to survive until the cold exit".
-fn emit_descriptor_captured(ops: &mut Asm, sub_like: bool) {
+fn emit_descriptor_captured(ops: &mut Asm) {
     dynasm!(ops
         ; movzx Rd(T0), Rb(T0)
         ; movzx Rd(T1), Rb(T1)
         ; shl Rd(T1), 1
         ; or Rd(T0), Rd(T1)
-    );
-    if sub_like {
-        dynasm!(ops ; xor Rd(T0), 1);
-    }
-    dynasm!(ops
         ; or Rd(T0), LazyFlags::DIRTY as i32
         ; mov [Rq(STATE) + LAZY_FLAGS_OFF], Rd(T0)
     );
@@ -3255,6 +4645,28 @@ fn emit_address(ops: &mut Asm, address: Address, pre_index: bool) -> Option<(u8,
     }
 }
 
+fn emit_scaled_u32_address(ops: &mut Asm, address: Address) -> bool {
+    if let Address::Register {
+        base,
+        offset:
+            Value::Shifted {
+                reg,
+                shift: ShiftType::Lsl,
+                by: Shifter::Imm(2),
+            },
+        add: true,
+    } = address
+        && base != 15
+    {
+        load_guest(ops, EFF, base);
+        load_guest(ops, T0, reg);
+        dynasm!(ops ; lea Rd(EFF), [Rq(EFF) + Rq(T0) * 4]);
+        true
+    } else {
+        false
+    }
+}
+
 fn emit_call_read(ops: &mut Asm, func: usize, fault: dynasmrt::DynamicLabel) {
     #[cfg(windows)]
     dynasm!(ops
@@ -3367,7 +4779,6 @@ fn emit_read_value(ops: &mut Asm, funcs: &MemFuncs, fault: dynasmrt::DynamicLabe
             continue;
         };
         let fast = ops.new_dynamic_label();
-        // With a zero window base the address is the offset already, so no move is needed (`SimpleMemory` is this kind)
         let offset = if window.base == 0 {
             EFF
         } else {
@@ -3384,7 +4795,6 @@ fn emit_read_value(ops: &mut Asm, funcs: &MemFuncs, fault: dynasmrt::DynamicLabe
         return emit_call_read(ops, funcs.read[size_index(size)], fault);
     }
     let done = ops.new_dynamic_label();
-    // The slow path sits to the side: a hit never reaches it, and it costs no unconditional jump
     emit_call_read(ops, funcs.read[size_index(size)], fault);
     dynasm!(ops ; jmp => done);
     for (fast, offset, window, ptr) in hits {
@@ -3459,6 +4869,120 @@ fn emit_write_value(
     dynasm!(ops ; => done);
 }
 
+fn emit_read_value_out_of_line(
+    ops: &mut Asm,
+    funcs: &MemFuncs,
+    size: MemSize,
+    fault: dynasmrt::DynamicLabel,
+    slows: &mut Vec<MemorySlow>,
+) -> bool {
+    let windows: Vec<_> = funcs
+        .windows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, window)| {
+            let window = (*window)?;
+            window_limit(window, size).map(|limit| (index, window, limit))
+        })
+        .collect();
+    if windows.is_empty() {
+        return false;
+    }
+    let slow = ops.new_dynamic_label();
+    let continuation = ops.new_dynamic_label();
+    for (i, (index, window, limit)) in windows.iter().copied().enumerate() {
+        let last = i + 1 == windows.len();
+        let miss = if last { slow } else { ops.new_dynamic_label() };
+        let offset = if window.base == 0 {
+            EFF
+        } else {
+            dynasm!(ops ; mov Rd(T0), Rd(EFF) ; sub Rd(T0), window.base as i32);
+            T0
+        };
+        dynasm!(ops ; cmp Rd(offset), limit as i32 ; ja => miss);
+        let base = window_reg(index);
+        if base != WINDOW {
+            dynasm!(ops ; mov Rq(base), QWORD window.ptr as i64);
+        }
+        match size {
+            MemSize::U8 => dynasm!(ops ; movzx Rd(RESULT), BYTE [Rq(base) + Rq(offset)]),
+            MemSize::U16 => dynasm!(ops ; movzx Rd(RESULT), WORD [Rq(base) + Rq(offset)]),
+            MemSize::U32 => dynasm!(ops ; mov Rd(RESULT), [Rq(base) + Rq(offset)]),
+        }
+        if !last {
+            dynasm!(ops ; jmp => continuation ; => miss);
+        }
+    }
+    dynasm!(ops ; => continuation);
+    slows.push(MemorySlow {
+        label: slow,
+        continuation,
+        fault,
+        kind: MemorySlowKind::Read {
+            function: funcs.read[size_index(size)],
+        },
+    });
+    true
+}
+
+fn emit_write_value_out_of_line(
+    ops: &mut Asm,
+    funcs: &MemFuncs,
+    size: MemSize,
+    value: u8,
+    fault: dynasmrt::DynamicLabel,
+    slows: &mut Vec<MemorySlow>,
+) -> bool {
+    let windows: Vec<_> = funcs
+        .windows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, window)| {
+            let window = (*window)?;
+            window_limit(window, size).map(|limit| (index, window, limit))
+        })
+        .collect();
+    if windows.is_empty() {
+        return false;
+    }
+    let slow = ops.new_dynamic_label();
+    let continuation = ops.new_dynamic_label();
+    for (i, (index, window, limit)) in windows.iter().copied().enumerate() {
+        let last = i + 1 == windows.len();
+        let miss = if last { slow } else { ops.new_dynamic_label() };
+        let offset = if window.base == 0 {
+            EFF
+        } else {
+            dynasm!(ops ; mov Rd(T0), Rd(EFF) ; sub Rd(T0), window.base as i32);
+            T0
+        };
+        dynasm!(ops ; cmp Rd(offset), limit as i32 ; ja => miss);
+        let base = window_reg(index);
+        if base != WINDOW {
+            dynasm!(ops ; mov Rq(base), QWORD window.ptr as i64);
+        }
+        match size {
+            MemSize::U8 => dynasm!(ops ; mov BYTE [Rq(base) + Rq(offset)], Rb(value)),
+            MemSize::U16 => dynasm!(ops ; mov WORD [Rq(base) + Rq(offset)], Rw(value)),
+            MemSize::U32 => dynasm!(ops ; mov [Rq(base) + Rq(offset)], Rd(value)),
+        }
+        if !last {
+            dynasm!(ops ; jmp => continuation ; => miss);
+        }
+    }
+    dynasm!(ops ; => continuation);
+    slows.push(MemorySlow {
+        label: slow,
+        continuation,
+        fault,
+        kind: MemorySlowKind::Write {
+            function: funcs.write[size_index(size)],
+            value,
+        },
+    });
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_load(
     ops: &mut Asm,
@@ -3470,6 +4994,7 @@ fn emit_load(
     signed: bool,
     pre_index: bool,
     writeback: bool,
+    slows: &mut Vec<MemorySlow>,
 ) {
     // An absolute address (a constant folded out of PC-relative addressing): whether a window covers it is known at compile time,
     // so on a hit not even a bounds check is emitted.
@@ -3489,12 +5014,23 @@ fn emit_load(
         return;
     }
 
-    let writeback_info = emit_address(ops, address, pre_index);
+    let scaled = funcs.scaled_u32_address
+        && size == MemSize::U32
+        && pre_index
+        && !writeback
+        && emit_scaled_u32_address(ops, address);
+    let writeback_info = if scaled {
+        None
+    } else {
+        emit_address(ops, address, pre_index)
+    };
     if writeback && let Some((base, offset_addr)) = writeback_info {
         store_guest(ops, base, offset_addr);
     }
 
-    emit_read_value(ops, funcs, fault, size);
+    if !funcs.out_of_line_slow || !emit_read_value_out_of_line(ops, funcs, size, fault, slows) {
+        emit_read_value(ops, funcs, fault, size);
+    }
 
     if signed {
         match size {
@@ -3516,8 +5052,8 @@ fn emit_store(
     size: MemSize,
     pre_index: bool,
     writeback: bool,
+    slows: &mut Vec<MemorySlow>,
 ) {
-    // Take the value first: if src happens to be the base register, the writeback would overwrite it
     load_guest(ops, T3, src);
 
     if let (Address::Absolute(addr), Some(window)) = (address, funcs.window())
@@ -3531,12 +5067,24 @@ fn emit_store(
         return;
     }
 
-    let writeback_info = emit_address(ops, address, pre_index);
+    let scaled = funcs.scaled_u32_address
+        && size == MemSize::U32
+        && pre_index
+        && !writeback
+        && emit_scaled_u32_address(ops, address);
+    let writeback_info = if scaled {
+        None
+    } else {
+        emit_address(ops, address, pre_index)
+    };
     if writeback && let Some((base, offset_addr)) = writeback_info {
         store_guest(ops, base, offset_addr);
     }
 
-    emit_write_value(ops, funcs, fault, size, T3);
+    if !funcs.out_of_line_slow || !emit_write_value_out_of_line(ops, funcs, size, T3, fault, slows)
+    {
+        emit_write_value(ops, funcs, fault, size, T3);
+    }
 }
 
 /// Computes the block's starting address into the spill area. An `LDM`/`STM` transfer address advances per iteration,
@@ -3721,5 +5269,181 @@ fn emit_store_multiple(
     dynasm!(ops ; => merge);
     if writeback {
         emit_block_writeback(ops, base, regs, add);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrOp, ShiftType, Shifter, Value};
+
+    fn block(start_pc: u32, next_pc: u32, instruction_count: u32, ops: Vec<IrOp>) -> BasicBlock {
+        BasicBlock {
+            start_pc,
+            next_pc,
+            terminal_pc: start_pc + (instruction_count - 1) * 4,
+            instruction_count,
+            ops,
+            has_cond: false,
+            entry_flags: EntryFlags::NoAccess,
+            flag_live_at: Vec::new(),
+            flag_live_mask_at: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn call_loop_leaf_rejects_divergent_unrolled_halves() {
+        let call_pc = 0x1000;
+        let callee = 0x2000;
+        let compare_pc = 0x3000;
+        let return_pc = 0x3010;
+        let exit_pc = 0x4000;
+        let a = block(
+            call_pc,
+            return_pc,
+            4,
+            vec![
+                IrOp::Alu {
+                    op: AluOp::Add,
+                    dst: Some(0),
+                    a: Value::Reg(0),
+                    b: Some(Value::Reg(2)),
+                    set_flags: false,
+                },
+                IrOp::Alu {
+                    op: AluOp::Add,
+                    dst: Some(2),
+                    a: Value::Reg(2),
+                    b: Some(Value::Imm(1)),
+                    set_flags: false,
+                },
+                IrOp::Alu {
+                    op: AluOp::Mov,
+                    dst: Some(14),
+                    a: Value::Imm(return_pc),
+                    b: None,
+                    set_flags: false,
+                },
+                IrOp::Jump {
+                    target: Value::Imm(callee),
+                },
+            ],
+        );
+        let b = block(
+            callee,
+            return_pc,
+            5,
+            vec![
+                IrOp::Alu {
+                    op: AluOp::Mov,
+                    dst: Some(3),
+                    a: Value::Shifted {
+                        reg: 0,
+                        shift: ShiftType::Lsr,
+                        by: Shifter::Imm(3),
+                    },
+                    b: None,
+                    set_flags: false,
+                },
+                IrOp::Alu {
+                    op: AluOp::Eor,
+                    dst: Some(0),
+                    a: Value::Reg(3),
+                    b: Some(Value::Shifted {
+                        reg: 0,
+                        shift: ShiftType::Lsl,
+                        by: Shifter::Imm(1),
+                    }),
+                    set_flags: false,
+                },
+                IrOp::Alu {
+                    op: AluOp::Eor,
+                    dst: Some(0),
+                    a: Value::Reg(0),
+                    b: Some(Value::Imm(0x1200)),
+                    set_flags: false,
+                },
+                IrOp::Alu {
+                    op: AluOp::Eor,
+                    dst: Some(0),
+                    a: Value::Reg(0),
+                    b: Some(Value::Imm(0x34)),
+                    set_flags: false,
+                },
+                IrOp::JumpExchange {
+                    target: Value::Reg(14),
+                },
+            ],
+        );
+        let c = |cond, target, next_pc| {
+            block(
+                compare_pc,
+                next_pc,
+                2,
+                vec![
+                    IrOp::Alu {
+                        op: AluOp::Cmp,
+                        dst: None,
+                        a: Value::Reg(4),
+                        b: Some(Value::Reg(2)),
+                        set_flags: true,
+                    },
+                    IrOp::BranchConditional {
+                        cond,
+                        target: Value::Imm(target),
+                    },
+                ],
+            )
+        };
+        let mut parts = [
+            a.clone(),
+            b.clone(),
+            c(0, exit_pc, call_pc),
+            a,
+            b,
+            c(1, call_pc, exit_pc),
+        ];
+        assert!(call_loop_leaf(&parts.iter().collect::<Vec<_>>()).is_some());
+
+        parts[3].ops[2] = IrOp::Alu {
+            op: AluOp::Mov,
+            dst: Some(14),
+            a: Value::Imm(return_pc + 4),
+            b: None,
+            set_flags: false,
+        };
+        assert!(call_loop_leaf(&parts.iter().collect::<Vec<_>>()).is_none());
+        parts[3].ops[2] = IrOp::Alu {
+            op: AluOp::Mov,
+            dst: Some(14),
+            a: Value::Imm(return_pc),
+            b: None,
+            set_flags: false,
+        };
+
+        parts[4].ops[3] = IrOp::Alu {
+            op: AluOp::Eor,
+            dst: Some(0),
+            a: Value::Reg(0),
+            b: Some(Value::Imm(0x35)),
+            set_flags: false,
+        };
+        assert!(call_loop_leaf(&parts.iter().collect::<Vec<_>>()).is_none());
+        parts[4].ops[3] = IrOp::Alu {
+            op: AluOp::Eor,
+            dst: Some(0),
+            a: Value::Reg(0),
+            b: Some(Value::Imm(0x34)),
+            set_flags: false,
+        };
+
+        parts[5].ops[0] = IrOp::Alu {
+            op: AluOp::Cmp,
+            dst: None,
+            a: Value::Reg(5),
+            b: Some(Value::Reg(2)),
+            set_flags: true,
+        };
+        assert!(call_loop_leaf(&parts.iter().collect::<Vec<_>>()).is_none());
     }
 }

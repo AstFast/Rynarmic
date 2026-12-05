@@ -1,0 +1,15 @@
+[package]
+name = "rynarmic-jni"
+description = "JNI binding over the shared rynarmic-capi C ABI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "rynarmic_jni"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rynarmic-capi = { path = "../rynarmic-capi" }
+jni = "0.21"

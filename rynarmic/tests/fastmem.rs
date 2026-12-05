@@ -24,20 +24,32 @@ fn cpu_with(words: &[u32]) -> Cpu<SimpleMemory> {
     cpu
 }
 
-/// A snapshot of one run: r0..r4, three memory words, and CPSR.
-type Snapshot = ([u32; 5], [u32; 3], u32);
+/// A snapshot of one run: r0..r4, five memory words, and CPSR.
+type Snapshot = ([u32; 5], [u32; 5], u32);
 
-/// Runs all three paths (single-step, JIT with inlining, JIT with callbacks only) once each and compares them.
+/// Runs interpreter, generic JIT, out-of-line and scaled-address JIT paths and compares them.
 fn both_paths(
     words: &[u32],
     setup: impl Fn(&mut Cpu<SimpleMemory>),
     steps: u32,
 ) -> (Snapshot, Snapshot) {
     let mut results = Vec::new();
-    for (jit, fastmem) in [(false, false), (true, true), (true, false)] {
+    for (jit, fastmem, out_of_line, scaled) in [
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+        (true, true, true, true),
+    ] {
         let mut cpu = cpu_with(words);
         cpu.set_jit_enabled(jit);
         cpu.set_fastmem_enabled(fastmem);
+        cpu.set_x64_options(rynarmic::backend::X64Options {
+            out_of_line_memory_slow: out_of_line,
+            x64_scaled_u32_address: scaled,
+            ..rynarmic::backend::X64Options::default()
+        });
         setup(&mut cpu);
         if jit {
             cpu.run_cached(steps as u64).unwrap();
@@ -60,6 +72,8 @@ fn both_paths(
                 cpu.memory.peek_u32(LAST_WORD - 4),
                 cpu.memory.peek_u32(LAST_WORD),
                 cpu.memory.peek_u32(CODE),
+                cpu.memory.peek_u32(0),
+                cpu.memory.peek_u32(0x20),
             ],
             cpu.state.cpsr.bits(),
         ));
@@ -72,6 +86,18 @@ fn both_paths(
     assert_eq!(
         results[0], results[2],
         "inlining disagrees with the callback path"
+    );
+    assert_eq!(
+        results[0], results[3],
+        "out-of-line slow paths disagree with the interpreter"
+    );
+    assert_eq!(
+        results[0], results[4],
+        "scaled addresses disagree with the interpreter"
+    );
+    assert_eq!(
+        results[0], results[5],
+        "scaled addresses with out-of-line slow paths disagree with the interpreter"
     );
     (results[0], results[1])
 }
@@ -173,6 +199,97 @@ fn store_beyond_window_is_dropped_like_the_callback() {
 }
 
 #[test]
+fn scaled_u32_addresses_wrap_and_cross_window_boundaries() {
+    let cases: [(u32, u32); 8] = [
+        (0x2000, 4),
+        (0x1FFC, 1),
+        (0x7FFC, 1),
+        (0xFFFF_F000, 0x400),
+        (0, 0x4000_0000),
+        (4, 4),
+        (LAST_WORD, 0),
+        (LAST_WORD - 8, 1),
+    ];
+    for (base, index) in cases {
+        let target = base.wrapping_add(index.wrapping_mul(4));
+        let mapped = target < MEMORY_SIZE as u32;
+        let (stepped, _) = both_paths(
+            &[0xE791_0102, 0xEAFF_FFFE], // ldr r0, [r1, r2, lsl #2] ; b .
+            |cpu| {
+                cpu.state.set_reg(0, 0xDEAD_BEEF);
+                cpu.state.set_reg(1, base);
+                cpu.state.set_reg(2, index);
+                if mapped {
+                    cpu.memory.write_u32(target, 0xCAFE_BABE);
+                }
+            },
+            1,
+        );
+        assert_eq!(
+            stepped.0[0],
+            if mapped { 0xCAFE_BABE } else { 0 },
+            "base={base:#x} index={index:#x} target={target:#x}"
+        );
+
+        let (stepped, _) = both_paths(
+            &[0xE781_0102, 0xEAFF_FFFE], // str r0, [r1, r2, lsl #2] ; b .
+            |cpu| {
+                cpu.state.set_reg(0, 0xCAFE_BABE);
+                cpu.state.set_reg(1, base);
+                cpu.state.set_reg(2, index);
+                if mapped {
+                    cpu.memory.write_u32(target, 0x1111_1111);
+                }
+            },
+            1,
+        );
+        let slot = if target == LAST_WORD - 4 {
+            Some(0)
+        } else if target == LAST_WORD {
+            Some(1)
+        } else if target == 0 {
+            Some(3)
+        } else if target == 0x20 {
+            Some(4)
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            assert_eq!(
+                stepped.1[slot],
+                if mapped { 0xCAFE_BABE } else { 0x1111_1111 }
+            );
+        }
+    }
+}
+
+#[test]
+fn scaled_address_writeback_and_postindex_keep_generic_semantics() {
+    for instruction in [0xE7B1_0102, 0xE691_0102] {
+        let (stepped, _) = both_paths(
+            &[instruction, 0xEAFF_FFFE],
+            |cpu| {
+                cpu.state.set_reg(0, 0xDEAD_BEEF);
+                cpu.state.set_reg(1, 0x2000);
+                cpu.state.set_reg(2, 4);
+                cpu.memory.write_u32(0x2000, 0x1111_1111);
+                cpu.memory.write_u32(0x2010, 0xCAFE_BABE);
+            },
+            1,
+        );
+        assert_eq!(stepped.0[1], 0x2010);
+        assert_eq!(
+            stepped.0[0],
+            if instruction == 0xE7B1_0102 {
+                0xCAFE_BABE
+            } else {
+                0x1111_1111
+            }
+        );
+    }
+}
+
+#[test]
 fn ldm_mixes_inlined_and_callback_words() {
     // A two-word batch read crosses the window's end: the first word is inlined and the second must fall back to the callback and read 0
     let program = [
@@ -204,7 +321,57 @@ fn ldm_mixes_inlined_and_callback_words() {
     );
 }
 
+#[test]
+fn deferred_slow_paths_keep_their_own_address_and_value() {
+    let program = [
+        0xE591_0000, // ldr r0, [r1]      outside the window
+        0xE583_2000, // str r2, [r3]      outside the window
+        0xE595_4000, // ldr r4, [r5]      inside the window
+        0xEAFF_FFFE, // b .
+    ];
+    let (stepped, _) = both_paths(
+        &program,
+        |cpu| {
+            cpu.state.set_reg(1, PAST_END);
+            cpu.state.set_reg(2, 0xCAFE_BABE);
+            cpu.state.set_reg(3, LAST_WORD + 1);
+            cpu.state.set_reg(5, LAST_WORD - 4);
+            cpu.memory.write_u32(LAST_WORD - 4, 0xFEED_FACE);
+            cpu.memory.write_u32(LAST_WORD, 0x1111_1111);
+        },
+        3,
+    );
+    assert_eq!(stepped.0[0], 0);
+    assert_eq!(stepped.0[4], 0xFEED_FACE);
+    assert_eq!(stepped.1[0], 0xFEED_FACE);
+    assert_eq!(stepped.1[1], 0x1111_1111);
+}
+
 /// Turning inlining off only swaps the implementation; the semantics may not move.
+#[test]
+fn out_of_line_memory_block_is_compiled_instead_of_falling_back() {
+    let program = [
+        0xE591_0000, // ldr r0, [r1]
+        0xEF00_0000, // swi #0
+    ];
+    let mut cpu = cpu_with(&program);
+    cpu.state.set_reg(1, LAST_WORD);
+    cpu.memory.write_u32(LAST_WORD, 0x1234_5678);
+    cpu.set_x64_options(rynarmic::backend::X64Options {
+        out_of_line_memory_slow: true,
+        ..rynarmic::backend::X64Options::default()
+    });
+
+    assert!(cpu.run_cached(10).is_err());
+    assert_eq!(cpu.state.reg(0), 0x1234_5678);
+    assert_eq!(cpu.cached_block_count(), 1);
+    assert_eq!(
+        cpu.compiled_block_count(),
+        1,
+        "the memory block must compile; a silently interpreted hot block invalidates the optimization"
+    );
+}
+
 #[test]
 fn fastmem_toggle_is_semantically_neutral() {
     let program = [

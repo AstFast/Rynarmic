@@ -24,6 +24,7 @@ const POOL: u32 = 0x4100;
 struct TwoWindows {
     code: Box<[u8]>,
     data: Box<[u8]>,
+    slow: Box<[u8]>,
 }
 
 impl TwoWindows {
@@ -31,6 +32,7 @@ impl TwoWindows {
         Self {
             code: vec![0u8; CODE_LEN].into_boxed_slice(),
             data: vec![0u8; DATA_LEN].into_boxed_slice(),
+            slow: vec![0u8; DATA_LEN].into_boxed_slice(),
         }
     }
 
@@ -41,6 +43,9 @@ impl TwoWindows {
         if (DATA_BASE..DATA_BASE + DATA_LEN as u32).contains(&addr) {
             return Some((&self.data, (addr - DATA_BASE) as usize));
         }
+        if (0x6000..0x7000).contains(&addr) {
+            return Some((&self.slow, (addr - 0x6000) as usize));
+        }
         None
     }
 
@@ -50,6 +55,9 @@ impl TwoWindows {
         }
         if (DATA_BASE..DATA_BASE + DATA_LEN as u32).contains(&addr) {
             return Some((&mut self.data, (addr - DATA_BASE) as usize));
+        }
+        if (0x6000..0x7000).contains(&addr) {
+            return Some((&mut self.slow, (addr - 0x6000) as usize));
         }
         None
     }
@@ -122,6 +130,35 @@ fn second_window_then_absolute_load_reads_the_right_segment() {
         cpu.compiled_block_count() > 0,
         "this path has to really take the JIT"
     );
+}
+
+#[test]
+fn out_of_line_slow_path_preserves_a_miss_before_a_window_hit() {
+    let mut memory = TwoWindows::new();
+    memory.write_word(CODE, 0xE3A0_1A06); // mov r1, #0x6000 (between windows)
+    memory.write_word(CODE + 4, 0xE591_0000); // ldr r0, [r1]
+    memory.write_word(CODE + 8, 0xE3A0_1902); // mov r1, #0x8000
+    memory.write_word(CODE + 12, 0xE591_2000); // ldr r2, [r1]
+    memory.write_word(CODE + 16, 0xE581_0004); // str r0, [r1, #4]
+    memory.write_word(CODE + 20, 0xEAFF_FFFE); // b .
+    memory.write_word(DATA_BASE, 0x1234_5678);
+    memory.write_word(DATA_BASE + 4, 0xAAAA_AAAA);
+    memory.write_word(0x6000, 0x0BAD_F00D);
+    let mut reference = Cpu::new(memory.clone());
+    reference.state.set_pc(CODE);
+    reference.set_jit_enabled(false);
+    reference.run(6).unwrap();
+    assert_eq!(reference.memory.peek_word(DATA_BASE + 4), 0x0BAD_F00D);
+    let mut cpu = Cpu::new(memory);
+    cpu.state.set_pc(CODE);
+    cpu.set_x64_options(rynarmic::backend::X64Options {
+        out_of_line_memory_slow: true,
+        ..Default::default()
+    });
+    cpu.run_cached(6).unwrap();
+    assert_eq!(cpu.state.reg(0), 0x0BAD_F00D);
+    assert_eq!(cpu.state.reg(2), 0x1234_5678);
+    assert_eq!(cpu.memory.peek_word(DATA_BASE + 4), 0x0BAD_F00D);
 }
 
 /// A differential control of the same shape: the JIT and the interpreter must produce one result.
@@ -282,4 +319,57 @@ fn stm_in_second_window_writes_the_right_segment() {
         0,
         "segment 0 should not be written"
     );
+}
+
+/// A list whose span is *longer than the window can hold*: five registers starting at `0x8ff8` run
+/// off the end of segment 1 (`[0x8000, 0x9000)`). The whole-list check must therefore miss and the
+/// per-element path take over — the first two elements hit the window, the rest fall to the callback.
+/// Without that split this reads whatever the window base arithmetic produces for the last three.
+#[test]
+fn ldm_span_past_the_window_edge_falls_back_per_element() {
+    let mut memory = TwoWindows::new();
+    memory.write_word(CODE, 0xE3A0_1902); // mov r1, #0x8000
+    memory.write_word(CODE + 4, 0xE281_1C0F); // add r1, r1, #0xf00
+    memory.write_word(CODE + 8, 0xE281_10F8); // add r1, r1, #0xf8  → r1 = 0x8ff8
+    memory.write_word(CODE + 12, 0xE8B1_01F0); // ldmia r1!, {r4-r8}
+    memory.write_word(CODE + 16, 0xEAFF_FFFE); // b .
+    memory.write_word(0x8FF8, 0x1111_1111);
+    memory.write_word(0x8FFC, 0x2222_2222);
+
+    let mut jit = Cpu::new(memory.clone());
+    jit.state.set_pc(CODE);
+    jit.run_cached(6).expect("the jit path");
+
+    let mut interp = Cpu::new(memory);
+    interp.state.set_pc(CODE);
+    interp.set_jit_enabled(false);
+    interp.run(6).expect("the single-step path");
+
+    assert!(
+        jit.compiled_block_count() > 0,
+        "this path has to really take the JIT"
+    );
+    assert_eq!(
+        jit.state.reg(4),
+        0x1111_1111,
+        "first element hits the window"
+    );
+    assert_eq!(
+        jit.state.reg(5),
+        0x2222_2222,
+        "second element still hits the window"
+    );
+    assert_eq!(
+        (jit.state.reg(6), jit.state.reg(7), jit.state.reg(8)),
+        (0, 0, 0),
+        "elements past 0x9000 come from the callback, which reads unmapped bytes as zero"
+    );
+    assert_eq!(jit.state.reg(1), 0x900C, "the list's writeback");
+    for reg in 1..=8 {
+        assert_eq!(
+            jit.state.reg(reg),
+            interp.state.reg(reg),
+            "r{reg} has to match the interpreter"
+        );
+    }
 }

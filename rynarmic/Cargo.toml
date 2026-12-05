@@ -5,6 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+exclude = [
+    "examples/dump_bench_loop.rs",
+    "examples/dump_block_ir.rs",
+    "examples/dump_code.rs",
+    "examples/dump_ir_diff.rs",
+    "examples/ir_at.rs",
+    "examples/vs_unicorn.rs",
+]
 
 [lib]
 name = "rynarmic"
@@ -12,7 +20,27 @@ path = "src/lib.rs"
 
 [dependencies]
 dynasmrt = "5.1.0"
+# Only the wasm backend needs it; kept optional so the x64 build stays lean.
+wasm-encoder = { version = "0.263.0", optional = true }
+
+[dev-dependencies]
+# Host-side runtime for the wasm backend's tests: instantiate and run the
+# emitted module without a browser.
+wasmi = "0.31"
+# Pretty-prints the emitted module as WAT, so the generated code can be read.
+wasmprinter = "0.263"
+# Validates optional proposal features such as the SIMD variant.
+wasmparser = "0.263"
 
 [features]
 default = []
+# The WebAssembly backend and its emitters.
+wasm-backend = ["dep:wasm-encoder"]
+# Test-only: inverts every guard and branch, so the differential suite must fail.
+wasm-mutation-cond = ["wasm-backend"]
+# Opt-in: a block whose branch loops back to its own start becomes a wasm loop on
+# the *per-block* module path. The batch path does not need this feature: it takes
+# the same switch as a `BatchOptions::fuse_self_loops` argument, which is on by
+# default because it avoids per-iteration dispatcher overhead.
+wasm-fuse = ["wasm-backend"]
 # Reserved for further JIT backends and tracing

@@ -12,6 +12,10 @@
 //! The limitation, recorded in the plan's known limits: this is not CoreMark, only a shape **close** to real compiler output.
 //! Until real firmware or CoreMark is wired in, any "real code runs at x MIPS" claim is a lower bound.
 
+// This module is `#[path]`-included by several tests and examples, and each one uses a subset:
+// a kernel unused by one consumer is still used by another, so dead-code warnings here are noise.
+#![allow(dead_code)]
+
 pub const CODE: u32 = 0x1000;
 pub const SRC: u32 = 0x2000;
 pub const DST: u32 = 0x3000;
@@ -135,8 +139,73 @@ pub fn udiv_program() -> Vec<u32> {
     ]
 }
 
+/// Repeats the division kernel without returning to the host. Each copy starts by reloading the
+/// dividend, and every non-final halt stub branches to the next copy. This keeps the block graph
+/// representative while making one `run()` long enough to amortize the JS/wasm boundary.
+#[allow(dead_code)]
+pub fn udiv_long_program(repeats: usize) -> Vec<u32> {
+    let one = udiv_program();
+    let mut program = Vec::with_capacity(repeats * (one.len() + 1));
+    for repeat in 0..repeats {
+        program.push(mov_imm(0, 123));
+        let copy = CODE + 4 * program.len() as u32;
+        program.extend_from_slice(&one[..one.len() - 1]);
+        let branch_at = copy + 4 * (one.len() - 1) as u32;
+        let target = if repeat + 1 < repeats {
+            branch_at + 4
+        } else {
+            branch_at
+        };
+        program.push(branch(cond::AL, branch_at, target));
+    }
+    program
+}
+
 /// The division kernel's instruction count (the correctness case advances by exactly this, not by guessing).
 pub const UDIV_INSTRUCTIONS: u64 = 3 + 32 * 9 + 1;
+
+/// A two-block cycle: A increments its induction variable and conditionally
+/// exits forward, otherwise it falls through to B; B updates an accumulator and
+/// jumps back to A. The host supplies r4 as the trip count.
+#[allow(dead_code)]
+pub fn cross_loop_program() -> Vec<u32> {
+    vec![
+        dp_imm(cond::AL, op::ADD, false, 3, 3, 1), // add  r3, r3, #1
+        cmp_reg(3, 4),                             // cmp  r3, r4
+        branch(cond::CS, CODE + 8, CODE + 20),     // bcs  halt
+        dp_imm(cond::AL, op::ADD, false, 2, 2, 1), // add  r2, r2, #1
+        branch(cond::AL, CODE + 16, CODE),         // b    head
+        branch(cond::AL, CODE + 20, CODE + 20),    // halt: b .
+    ]
+}
+
+/// The tightest possible block a real loop can have: `subs r2, r2, #1 ; bne back`.
+/// Two instructions, one guard, no memory access, so the per-block cost it
+/// reports is the floor any dispatch scheme has to pay.
+pub fn countdown_program() -> Vec<u32> {
+    vec![
+        subs_imm(2, 2, 1),                // subs r2, r2, #1
+        branch(cond::NE, CODE + 4, CODE), // bne  loop
+    ]
+}
+
+/// How many guest instructions one pass through the countdown block executes.
+pub const COUNTDOWN_INSTRUCTIONS_PER_BLOCK: u64 = 2;
+
+/// Four independent word loads per iteration, all from the same window
+/// (no write-back, so it cannot walk out of bounds): six instructions, four of
+/// them memory, one guard. Ends by falling off the program, which is a clean
+/// hand-back to the driver instead of a `b .` spin.
+pub fn read4_program() -> Vec<u32> {
+    vec![
+        0xE591_3000,       // ldr r3, [r1]      ; the emitter sees a pre-indexed [base,#0]
+        0xE591_4004,       // ldr r4, [r1, #4]
+        0xE591_5008,       // ldr r5, [r1, #8]
+        0xE591_600C,       // ldr r6, [r1, #12]
+        subs_imm(2, 2, 1), // subs r2, r2, #1
+        branch(cond::NE, CODE + 20, CODE), // bne loop
+    ]
+}
 
 /// An unrolled-by-four word copy: four reads and four writes per iteration, ten instructions per block.
 /// On entry r0 is the destination, r1 the source and r2 the word count (a multiple of four).
@@ -156,6 +225,29 @@ pub fn memcpy_program() -> Vec<u32> {
         subs_imm(2, 2, 4),                          // subs r2, r2, #4
         branch(cond::NE, bne_pc, CODE),             // bne  loop
         branch(cond::AL, CODE + 0x28, CODE + 0x28), // b .
+    ]
+}
+
+/// The copy kernel with a scalar post-index tail. The final load/store exercise
+/// the unchecked scalar tail under the same merged guard.
+#[allow(dead_code)]
+pub fn memcpy_tail_program() -> Vec<u32> {
+    const PER_ROUND: u32 = 12;
+    let bne_pc = CODE + (PER_ROUND - 1) * 4;
+    vec![
+        ldr_post(3, 1, 4),
+        ldr_post(4, 1, 4),
+        ldr_post(5, 1, 4),
+        ldr_post(6, 1, 4),
+        str_post(3, 0, 4),
+        str_post(4, 0, 4),
+        str_post(5, 0, 4),
+        str_post(6, 0, 4),
+        ldr_post(7, 1, 4),
+        str_post(7, 0, 4),
+        subs_imm(2, 2, 4),
+        branch(cond::NE, bne_pc, CODE),
+        branch(cond::AL, CODE + PER_ROUND * 4, CODE + PER_ROUND * 4),
     ]
 }
 

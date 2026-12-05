@@ -16,8 +16,8 @@ const PROGRAM_LEN: usize = 120;
 ///
 /// That is not just to make the test pass: the block cache's premise is that the code region is not rewritten at will.
 /// The moment a random program's `str` rewrites the code, the single-step path reads the new instruction while the block path still runs the old block:
-/// that is the semantic boundary of **self-modifying code**, which a real host handles with page protection plus invalidation (see PERF.md),
-/// and the test excludes it with a read-only code region.
+/// that is the semantic boundary of **self-modifying code**, which a real host handles with page protection plus invalidation.
+/// The test excludes it with a read-only code region.
 struct RomMemory {
     inner: SimpleMemory,
 }
