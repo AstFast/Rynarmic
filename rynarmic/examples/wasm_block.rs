@@ -42,6 +42,7 @@ fn main() {
         terminal_pc: 0x1008,
         instruction_count: 3,
         ops,
+        op_pc: vec![0x1000; n],
         has_cond: false,
         entry_flags: EntryFlags::NoAccess,
         flag_live_at: vec![true; n + 1],

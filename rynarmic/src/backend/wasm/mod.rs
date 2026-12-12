@@ -13,10 +13,20 @@
 //! * `MUL` sets NZ only.
 //!
 //! Emitted today: `Alu` (all sixteen, immediate and register shifts, flags,
-//! test ops), `Mul`, `Clz`, `Load`/`Store` of every width with pre/post index
-//! and writeback, LDM/STM, `Cond` guards, `Jump`/`BranchConditional`/`JumpExchange`.
-//! Everything else reports [`Unsupported`], and the caller keeps that block on
-//! the interpreter.
+//! test ops), `Mul`/`MulLong`/`MulHalf`/`MulWordHalf`, `Clz`, `Saturating`
+//! (`QADD`/`QSUB`/`QDADD`/`QDSUB`), `Swap` (`SWP`/`SWPB`), `Load`/`Store` of
+//! every width with pre/post index and writeback, `LoadDouble`/`StoreDouble`
+//! (`LDRD`/`STRD`), LDM/STM, `ReadStatus`/`WriteStatus` (`MRS`/`MSR`), `Swi`
+//! and `Breakpoint` (`SVC`/`BKPT`, as a marker plus an exit at that
+//! instruction), `Cond` guards, and the three control transfers. The register
+//! match has no catch-all, so a new IR shape cannot slip through unwritten.
+//!
+//! What a block can be refused for is memory, never an instruction: an access
+//! whose instruction address the block cannot name — a [`BasicBlock`] assembled
+//! by hand without an `op_pc` table — is refused rather than approximated,
+//! because a side exit has to point the host at the instruction it stopped at.
+//! Everything else compiles: an absolute address outside every declared window
+//! becomes a side exit at that instruction, not a refusal.
 
 use std::mem::offset_of;
 
@@ -27,14 +37,29 @@ use wasm_encoder::{
 };
 
 use crate::ir::facts::{may_fault, reads_reg, writes_reg};
-use crate::ir::{Address, AluOp, IrOp, MemSize, ShiftType, Shifter, Value};
+use crate::ir::{Address, AluOp, IrOp, MemSize, SatOp, ShiftType, Shifter, Value};
 use crate::state::{ArmState, Cpsr};
 use crate::{
     BasicBlock,
     block::{EntryFlags, cpsr_bits, flag_live_mask_with, flag_read_mask, flag_write_mask},
 };
 
+pub mod layout;
+pub mod region;
+pub mod runtime;
+pub use layout::{
+    LayoutError, PAGE_SIZE, STATUS_SIDE_EXIT, SideExit, WasmLayout, WasmWindow, WindowSpec,
+    exit_info,
+};
+pub use region::{WasmBackend, WasmCounters, WasmRun, WasmStop};
+pub use runtime::{WasmInstance, WasmRuntime, WasmRuntimeError};
+
 /// Guest RAM occupies `[0, RAM_SIZE)`; the state area starts right after it.
+///
+/// These two constants describe [`WasmLayout::default`], the fixture layout every pre-existing test
+/// was written against. A module compiled for a different layout gets its addresses from
+/// [`WasmLayout`] instead; these are kept so the old entry points and their tests keep meaning what
+/// they always did.
 pub const RAM_SIZE: u32 = 64 * 1024;
 /// Page-aligned start of `ArmState` (page 1 of the shared memory).
 pub const STATE_BASE: u32 = RAM_SIZE;
@@ -83,9 +108,15 @@ const BUD: u32 = 26;
 const PA: u32 = 27;
 const PB: u32 = 28;
 const PRES: u32 = 29;
-const SQ: u32 = 30;
+/// The guest PC a side exit has to report; written on the cold exit path only.
+const XP: u32 = 30;
 
-const LOCALS_I32: u32 = 30; // r0..r15, CPSR, T0..T7, RET, BUD, PA, PB, PRES
+/// r0..r15, CPSR, T0..T7, RET, BUD, PA, PB, PRES, XP.
+const LOCALS_I32: u32 = 31;
+/// The one i64 local: the sign-extended sum used for the overflow flag. It is declared after the
+/// i32 block, so its index is exactly `LOCALS_I32` — which is why it is derived rather than spelled
+/// out, and why adding an i32 local must not silently renumber it.
+const SQ: u32 = LOCALS_I32;
 const LOCALS_I64: u32 = 1;
 
 /// All four flags, in the [`crate::block`] bit-set encoding the liveness table uses.
@@ -479,7 +510,13 @@ fn emit_block_body(
     selective_flags: bool,
     deferred_flags: bool,
 ) -> Result<(), Unsupported> {
-    let (must_load, written) = analyse(block);
+    // A written register needs its entry value even when the block only writes it: the fault path
+    // spills the **whole** register file (a faulting access has to hand the host exactly the state
+    // the interpreter leaves), so a local that was never loaded would be spilled as zero. The
+    // batch path already folds `written` in for the same reason; this one has to as well, or the
+    // registers a block merely writes would be zeroed by its own fault handler.
+    let (needs, written) = analyse(block);
+    let must_load = needs | written;
 
     for r in 0..16u32 {
         if must_load & (1 << r) == 0 {
@@ -556,6 +593,8 @@ fn emit_block_body(
     };
 
     let mut st = Emitter {
+        layout: WasmLayout::default(),
+        op_pc: block.op_pc.clone(),
         written,
         returned: false,
         nesting: base,
@@ -598,11 +637,15 @@ fn emit_block_body(
     }
     f.instruction(&Instruction::End); // closes B — normal exits land here
     f.instruction(&Instruction::Br(1)); // ...and skip the fault handler
-    f.instruction(&Instruction::End); // closes F — faults land here
+    f.instruction(&Instruction::End); // closes F — a guarded access lands here
+    // Shared side-exit handler: the record is already written by the guard site, so all that is
+    // left is to stop the slice and hand over an **interpreter-exact** state — the whole register
+    // file, the materialized CPSR, and the PC of the instruction that side-exited.
     f.instruction(&Instruction::I32Const(fault_addr() as i32));
     f.instruction(&Instruction::I32Const(1));
     f.instruction(&Instruction::I32Store(memarg(2)));
-    f.instruction(&Instruction::I32Const(block.start_pc as i32));
+    st.spill_all(f);
+    f.instruction(&Instruction::LocalGet(XP));
     f.instruction(&Instruction::LocalSet(RET));
     f.instruction(&Instruction::End); // closes OUT — both paths fall through
 
@@ -927,13 +970,16 @@ pub fn compile_batch(blocks: &[BasicBlock], base_pc: u32) -> Result<Vec<u8>, Uns
 /// still page 1 of the shared memory.
 const PC_SLOT: u32 = 256;
 const COUNT_SLOT: u32 = 260;
-const STATUS_SLOT: u32 = 264;
 const _: () = assert!(std::mem::size_of::<ArmState>() as u32 <= PC_SLOT);
 
-const SLICE_LIMIT: u32 = 31;
-const SLICE_LEFT: u32 = 32;
-const SLICE_CONT: u32 = 33;
-const SLICE_STATE: u32 = 34;
+/// The four locals the tier-sliced wrapper adds. Derived from the fixed block rather than spelled
+/// out: they must land **after** the i64 local, and hard-coded indices are exactly how a new i32
+/// local silently shifts this kind of table onto the wrong type.
+const SLICE_BASE: u32 = LOCALS_I32 + LOCALS_I64;
+const SLICE_LIMIT: u32 = SLICE_BASE;
+const SLICE_LEFT: u32 = SLICE_BASE + 1;
+const SLICE_CONT: u32 = SLICE_BASE + 2;
+const SLICE_STATE: u32 = SLICE_BASE + 3;
 
 /// Address the inline batch's wrapper writes the entry PC to.
 pub fn pc_slot_addr() -> u32 {
@@ -951,10 +997,27 @@ pub fn count_slot_addr() -> u32 {
 ///
 /// Keeping registers resident removes the prologue/epilogue pair for every
 /// block but the first and last of a call.
+///
+/// This entry point compiles for [`WasmLayout::default`] — the two-page fixture layout. A host
+/// with its own memory map calls [`compile_batch_inline_with_layout`].
 pub fn compile_batch_inline(
     blocks: &[BasicBlock],
     base_pc: u32,
     options: BatchOptions,
+) -> Result<Vec<u8>, Unsupported> {
+    compile_batch_inline_with_layout(blocks, base_pc, options, &WasmLayout::default())
+}
+
+/// As [`compile_batch_inline`], for an explicit memory layout.
+///
+/// Every address the module bakes in — the register file, the `CPSR` word, the budget, the argument
+/// slots, the side-exit record — comes from `layout`, and so do the memory pages it imports and the
+/// windows each access is guarded against.
+pub fn compile_batch_inline_with_layout(
+    blocks: &[BasicBlock],
+    base_pc: u32,
+    options: BatchOptions,
+    layout: &WasmLayout,
 ) -> Result<Vec<u8>, Unsupported> {
     if blocks.is_empty() {
         return Err(Unsupported("empty batch"));
@@ -1004,8 +1067,8 @@ pub fn compile_batch_inline(
         "env",
         "memory",
         EntityType::Memory(MemoryType {
-            minimum: 2,
-            maximum: Some(2),
+            minimum: layout.min_pages as u64,
+            maximum: layout.max_pages.map(|pages| pages as u64),
             memory64: false,
             shared: false,
             page_size_log2: None,
@@ -1046,7 +1109,9 @@ pub fn compile_batch_inline(
     };
     let simd_local = if options.simd_memory
         && options.merge_memory_guards
-        && blocks.iter().any(block_has_simd_copy)
+        && blocks
+            .iter()
+            .any(|block| block_has_simd_copy(block, layout))
     {
         let local = next_local;
         locals.push((1, ValType::V128));
@@ -1057,7 +1122,9 @@ pub fn compile_batch_inline(
     };
     let simd_pending_local = if simd_local.is_some()
         && options.defer_simd_extracts
-        && blocks.iter().any(block_can_defer_simd_extracts)
+        && blocks
+            .iter()
+            .any(|block| block_can_defer_simd_extracts(block, layout))
     {
         let local = next_local;
         locals.push((1, ValType::I32));
@@ -1066,10 +1133,10 @@ pub fn compile_batch_inline(
         None
     };
     let mut f = Function::new(locals);
-    f.instruction(&Instruction::I32Const(pc_slot_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.pc_slot_addr() as i32));
     f.instruction(&Instruction::I32Load(memarg(2)));
     f.instruction(&Instruction::LocalSet(RET));
-    f.instruction(&Instruction::I32Const(budget_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.budget_addr() as i32));
     f.instruction(&Instruction::I32Load(memarg(2)));
     f.instruction(&Instruction::LocalSet(BUD));
     if options.slice_instructions.is_some() {
@@ -1079,7 +1146,7 @@ pub fn compile_batch_inline(
     // `n` caps the instruction count of this call; the state budget caps it too.
     // Since both are counted in instructions, take the smaller one and keep a
     // single counter in the loop.
-    f.instruction(&Instruction::I32Const(count_slot_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.count_slot_addr() as i32));
     f.instruction(&Instruction::I32Load(memarg(2)));
     f.instruction(&Instruction::LocalSet(T0));
     f.instruction(&Instruction::LocalGet(BUD));
@@ -1109,11 +1176,11 @@ pub fn compile_batch_inline(
         if must_load & (1 << r) == 0 {
             continue;
         }
-        f.instruction(&Instruction::I32Const(r_addr(r) as i32));
+        f.instruction(&Instruction::I32Const(layout.r_addr(r) as i32));
         f.instruction(&Instruction::I32Load(memarg(2)));
         f.instruction(&Instruction::LocalSet(r));
     }
-    f.instruction(&Instruction::I32Const(cpsr_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.cpsr_addr() as i32));
     f.instruction(&Instruction::I32Load(memarg(2)));
     f.instruction(&Instruction::LocalSet(CPSR));
 
@@ -1122,6 +1189,7 @@ pub fn compile_batch_inline(
         blocks,
         base_pc,
         options,
+        layout,
         &call_return_plans,
         written,
         simd_local,
@@ -1133,14 +1201,14 @@ pub fn compile_batch_inline(
         if written & (1 << r) == 0 {
             continue;
         }
-        f.instruction(&Instruction::I32Const(r_addr(r) as i32));
+        f.instruction(&Instruction::I32Const(layout.r_addr(r) as i32));
         f.instruction(&Instruction::LocalGet(r));
         f.instruction(&Instruction::I32Store(memarg(2)));
     }
-    f.instruction(&Instruction::I32Const(cpsr_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.cpsr_addr() as i32));
     f.instruction(&Instruction::LocalGet(CPSR));
     f.instruction(&Instruction::I32Store(memarg(2)));
-    f.instruction(&Instruction::I32Const(budget_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.budget_addr() as i32));
     if options.slice_instructions.is_some() {
         f.instruction(&Instruction::LocalGet(SLICE_STATE));
         f.instruction(&Instruction::LocalGet(SLICE_LIMIT));
@@ -1152,17 +1220,17 @@ pub fn compile_batch_inline(
     }
     f.instruction(&Instruction::I32Store(memarg(2)));
     if options.slice_instructions.is_some() {
-        f.instruction(&Instruction::I32Const(pc_slot_addr() as i32));
+        f.instruction(&Instruction::I32Const(layout.pc_slot_addr() as i32));
         f.instruction(&Instruction::LocalGet(RET));
         f.instruction(&Instruction::I32Store(memarg(2)));
-        f.instruction(&Instruction::I32Const(count_slot_addr() as i32));
+        f.instruction(&Instruction::I32Const(layout.count_slot_addr() as i32));
         f.instruction(&Instruction::LocalGet(SLICE_LEFT));
         f.instruction(&Instruction::LocalGet(SLICE_LIMIT));
         f.instruction(&Instruction::LocalGet(BUD));
         f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::I32Store(memarg(2)));
-        f.instruction(&Instruction::I32Const((STATE_BASE + STATUS_SLOT) as i32));
+        f.instruction(&Instruction::I32Const(layout.status_addr() as i32));
         f.instruction(&Instruction::LocalGet(SLICE_CONT));
         f.instruction(&Instruction::I32Store(memarg(2)));
     }
@@ -1176,7 +1244,11 @@ pub fn compile_batch_inline(
     } else {
         Function::new([])
     };
-    f.instruction(&Instruction::I32Const(fault_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.fault_addr() as i32));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32Store(memarg(2)));
+    // A stale side-exit record from a previous call must not be read as this call's.
+    f.instruction(&Instruction::I32Const(layout.status_addr() as i32));
     f.instruction(&Instruction::I32Const(0));
     f.instruction(&Instruction::I32Store(memarg(2)));
     f.instruction(&Instruction::LocalGet(1));
@@ -1184,17 +1256,17 @@ pub fn compile_batch_inline(
     f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
     f.instruction(&Instruction::LocalGet(0));
     f.instruction(&Instruction::Else);
-    f.instruction(&Instruction::I32Const(pc_slot_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.pc_slot_addr() as i32));
     f.instruction(&Instruction::LocalGet(0));
     f.instruction(&Instruction::I32Store(memarg(2)));
-    f.instruction(&Instruction::I32Const(count_slot_addr() as i32));
+    f.instruction(&Instruction::I32Const(layout.count_slot_addr() as i32));
     f.instruction(&Instruction::LocalGet(1));
     f.instruction(&Instruction::I32Store(memarg(2)));
     if options.slice_instructions.is_some() {
         let pc = 2u32;
         let initial_state = 3u32;
         let initial_limit = 4u32;
-        f.instruction(&Instruction::I32Const(budget_addr() as i32));
+        f.instruction(&Instruction::I32Const(layout.budget_addr() as i32));
         f.instruction(&Instruction::I32Load(memarg(2)));
         f.instruction(&Instruction::LocalSet(initial_state));
         f.instruction(&Instruction::LocalGet(1));
@@ -1213,30 +1285,30 @@ pub fn compile_batch_inline(
         f.instruction(&Instruction::Loop(BlockType::Empty)); // LOOP
         f.instruction(&Instruction::Call(0));
         f.instruction(&Instruction::LocalSet(pc));
-        f.instruction(&Instruction::I32Const(fault_addr() as i32));
+        f.instruction(&Instruction::I32Const(layout.fault_addr() as i32));
         f.instruction(&Instruction::I32Load(memarg(2)));
         f.instruction(&Instruction::BrIf(1));
-        f.instruction(&Instruction::I32Const(budget_addr() as i32));
-        f.instruction(&Instruction::I32Load(memarg(2)));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32LeS);
-        f.instruction(&Instruction::BrIf(1));
-        f.instruction(&Instruction::I32Const(count_slot_addr() as i32));
+        f.instruction(&Instruction::I32Const(layout.budget_addr() as i32));
         f.instruction(&Instruction::I32Load(memarg(2)));
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::I32LeS);
         f.instruction(&Instruction::BrIf(1));
-        f.instruction(&Instruction::I32Const((STATE_BASE + STATUS_SLOT) as i32));
+        f.instruction(&Instruction::I32Const(layout.count_slot_addr() as i32));
+        f.instruction(&Instruction::I32Load(memarg(2)));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32LeS);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::I32Const(layout.status_addr() as i32));
         f.instruction(&Instruction::I32Load(memarg(2)));
         f.instruction(&Instruction::I32Eqz);
         f.instruction(&Instruction::BrIf(1));
         f.instruction(&Instruction::Br(0));
         f.instruction(&Instruction::End); // LOOP
         f.instruction(&Instruction::End); // EXIT
-        f.instruction(&Instruction::I32Const(budget_addr() as i32));
+        f.instruction(&Instruction::I32Const(layout.budget_addr() as i32));
         f.instruction(&Instruction::LocalGet(initial_limit));
         f.instruction(&Instruction::LocalGet(initial_state));
-        f.instruction(&Instruction::I32Const(budget_addr() as i32));
+        f.instruction(&Instruction::I32Const(layout.budget_addr() as i32));
         f.instruction(&Instruction::I32Load(memarg(2)));
         f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::I32Sub);
@@ -1258,21 +1330,44 @@ pub fn compile_batch_inline(
     Ok(module.finish())
 }
 
+/// How far a block's PC is shifted to get its dispatcher slot: 2 when every block start is a
+/// multiple of four bytes from the base (ARM, and 4-aligned Thumb), otherwise 1 (Thumb code that
+/// steps by two).
+///
+/// Shared with [`region::WasmBackend`], which has to agree: it decides how many blocks make the
+/// region *dense* in the same slot space, and a disagreement would truncate a region that the
+/// dispatcher could express, or build one with a hole in the table.
+pub(crate) fn slot_shift(blocks: &[BasicBlock], base_pc: u32) -> u32 {
+    if blocks
+        .iter()
+        .all(|b| b.start_pc.wrapping_sub(base_pc) % 4 == 0)
+    {
+        2
+    } else {
+        1
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inline_dispatch(
     f: &mut Function,
     blocks: &[BasicBlock],
     base_pc: u32,
     options: BatchOptions,
+    layout: &WasmLayout,
     call_return_plans: &[Option<CallReturnPlan>],
     written: u16,
     simd_local: Option<u32>,
     simd_pending_local: Option<u32>,
     select_cond_local: Option<u32>,
 ) -> Result<Vec<BranchHint>, Unsupported> {
+    // Slot = (pc - base_pc) >> shift. Four-byte steps for ARM, two for Thumb: taking the shift
+    // from the block starts keeps every existing 4-aligned batch byte-identical while letting a
+    // halfword-stepped Thumb region use the same dispatcher.
+    let shift = slot_shift(blocks, base_pc);
     let table_len = blocks
         .iter()
-        .map(|b| ((b.start_pc - base_pc) / 4) as usize)
+        .map(|b| (b.start_pc.wrapping_sub(base_pc) >> shift) as usize)
         .max()
         .unwrap_or(0)
         + 1;
@@ -1290,7 +1385,7 @@ fn emit_inline_dispatch(
     f.instruction(&Instruction::LocalGet(RET));
     f.instruction(&Instruction::I32Const(base_pc as i32));
     f.instruction(&Instruction::I32Sub);
-    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Const(shift as i32));
     f.instruction(&Instruction::I32ShrU);
     let mut depths: Vec<u32> = (0..table_len).map(|s| (arms - 1 - s) as u32).collect();
     depths.push(0);
@@ -1308,7 +1403,7 @@ fn emit_inline_dispatch(
         targets.push(
             blocks
                 .iter()
-                .position(|b| ((b.start_pc - base_pc) / 4) as usize == slot),
+                .position(|b| (b.start_pc.wrapping_sub(base_pc) >> shift) as usize == slot),
         );
     }
 
@@ -1370,6 +1465,8 @@ fn emit_inline_dispatch(
         }
 
         let mut st = Emitter {
+            layout: *layout,
+            op_pc: block.op_pc.clone(),
             written,
             returned: false,
             nesting,
@@ -1397,7 +1494,7 @@ fn emit_inline_dispatch(
                 && options.simd_memory
                 && fuse
                 && simd_pending_local.is_some()
-                && block_can_defer_simd_extracts(block),
+                && block_can_defer_simd_extracts(block, layout),
             fuse_cond_regions: options.fuse_cond_regions,
             select_cond_local,
             loop_tail,
@@ -1445,6 +1542,8 @@ fn emit_inline_dispatch(
             } else {
                 None
             };
+            // The tail belongs to another block, so its operations are addressed by *its* table.
+            st.op_pc = tail.op_pc.clone();
             st.emit_range(f, &tail.ops, 0, tail_live)?;
         }
         if let Some(hints) = st.branch_hints.as_mut() {
@@ -1459,16 +1558,15 @@ fn emit_inline_dispatch(
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::Br(slot as u32 + 1));
         f.instruction(&Instruction::End);
-        f.instruction(&Instruction::I32Const(fault_addr() as i32));
+        // Shared side-exit handler for every guarded access in this block. `cross` loops used to
+        // carry the PC in `PA`; the guard site now parks the exact instruction address in `XP`, so
+        // the record and the returned PC agree even inside a fused cross-loop tail.
+        f.instruction(&Instruction::I32Const(layout.fault_addr() as i32));
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::I32Store(memarg(2)));
-        if cross.is_some() {
-            f.instruction(&Instruction::LocalGet(PA));
-            f.instruction(&Instruction::LocalSet(RET));
-        } else {
-            f.instruction(&Instruction::I32Const(block.start_pc as i32));
-            f.instruction(&Instruction::LocalSet(RET));
-        }
+        st.spill_all(f);
+        f.instruction(&Instruction::LocalGet(XP));
+        f.instruction(&Instruction::LocalSet(RET));
         f.instruction(&Instruction::Br(slot as u32 + 1));
     }
     f.instruction(&Instruction::End);
@@ -1538,7 +1636,9 @@ pub fn compile_batch_inline_sustained(
     };
     let simd_local = if options.simd_memory
         && options.merge_memory_guards
-        && blocks.iter().any(block_has_simd_copy)
+        && blocks
+            .iter()
+            .any(|block| block_has_simd_copy(block, &WasmLayout::default()))
     {
         let local = next_local;
         locals.push((1, ValType::V128));
@@ -1549,7 +1649,9 @@ pub fn compile_batch_inline_sustained(
     };
     let simd_pending_local = if simd_local.is_some()
         && options.defer_simd_extracts
-        && blocks.iter().any(block_can_defer_simd_extracts)
+        && blocks
+            .iter()
+            .any(|block| block_can_defer_simd_extracts(block, &WasmLayout::default()))
     {
         let local = next_local;
         locals.push((1, ValType::I32));
@@ -1681,6 +1783,7 @@ pub fn compile_batch_inline_sustained(
         blocks,
         base_pc,
         options,
+        &WasmLayout::default(),
         &call_return_plans,
         written,
         simd_local,
@@ -1783,11 +1886,27 @@ fn fuse_call_return_blocks(
         let call = &out[index];
         let callee = &out[callee_index];
         let returned = &out[return_index];
+        // The fused block spans three source blocks, so its per-operation instruction addresses are
+        // concatenated the same way — and only when all three tables line up item for item. A table
+        // that does not line up is not repaired here, because a guessed instruction address is
+        // worse than no fusion: a side exit would then point the host at a neighbouring
+        // instruction. Skipping the fusion keeps every block's table whole, and the un-fused call
+        // still runs on its own arm.
+        if call.op_pc.len() != call.ops.len()
+            || callee.op_pc.len() != callee.ops.len()
+            || returned.op_pc.len() != returned.ops.len()
+        {
+            continue;
+        }
         let mut ops =
             Vec::with_capacity(call.ops.len() + callee.ops.len() + returned.ops.len() - 2);
         ops.extend_from_slice(&call.ops[..call.ops.len() - 1]);
         ops.extend_from_slice(&callee.ops[..callee.ops.len() - 1]);
         ops.extend_from_slice(&returned.ops);
+        let mut op_pc = Vec::with_capacity(ops.len());
+        op_pc.extend_from_slice(&call.op_pc[..call.ops.len() - 1]);
+        op_pc.extend_from_slice(&callee.op_pc[..callee.ops.len() - 1]);
+        op_pc.extend_from_slice(&returned.op_pc);
         let mut flag_live_mask_at = flag_live_mask_with(&ops, F_ALL);
         for boundary in [call.ops.len() - 1, call.ops.len() + callee.ops.len() - 2] {
             flag_live_mask_at[boundary] = F_ALL;
@@ -1810,6 +1929,7 @@ fn fuse_call_return_blocks(
                 + callee.instruction_count
                 + returned.instruction_count,
             ops,
+            op_pc,
             has_cond: false,
             entry_flags: call.entry_flags,
             flag_live_at,
@@ -1902,7 +2022,7 @@ fn has_inner_control(op: &IrOp) -> bool {
 }
 
 /// Which registers must be loaded on entry and which are written on exit.
-fn analyse(block: &BasicBlock) -> (u16, u16) {
+pub(super) fn analyse(block: &BasicBlock) -> (u16, u16) {
     let mut must_load = 0u16;
     let mut defined = 0u16;
     let mut written = 0u16;
@@ -1938,14 +2058,103 @@ fn access(op: &IrOp) -> (u16, u16) {
                 writes |= 1 << d;
             }
         }
+        // Both multiplicands are reads. Leaving them out used to make a block whose `mul` takes
+        // its operands from outside the block compute with whatever the locals held — zero.
         IrOp::Mul {
-            dst, accumulate, ..
+            dst,
+            a,
+            b,
+            accumulate,
+            ..
         } => {
+            reads |= (1 << a) | (1 << b);
             if let Some(acc) = accumulate {
                 reads |= 1 << acc;
             }
             writes |= 1 << dst;
         }
+        IrOp::MulLong {
+            lo,
+            hi,
+            a,
+            b,
+            accumulate,
+            ..
+        } => {
+            reads |= (1 << a) | (1 << b);
+            if accumulate {
+                reads |= (1 << lo) | (1 << hi);
+            }
+            writes |= (1 << lo) | (1 << hi);
+        }
+        // The halfword multiplies differ in where their operands and result live, so each shape
+        // names them itself: the long form accumulates into `dst`/`dst + 1`, the others into `dst`.
+        IrOp::MulHalf {
+            dst,
+            addend,
+            a,
+            b,
+            long,
+            ..
+        } => {
+            reads |= (1 << a) | (1 << b);
+            if let Some(acc) = addend {
+                reads |= 1 << acc;
+            }
+            if long {
+                reads |= (1 << dst) | (1 << (dst + 1));
+                writes |= (1 << dst) | (1 << (dst + 1));
+            } else {
+                writes |= 1 << dst;
+            }
+        }
+        IrOp::MulWordHalf {
+            dst, addend, a, b, ..
+        } => {
+            reads |= (1 << a) | (1 << b);
+            if let Some(acc) = addend {
+                reads |= 1 << acc;
+            }
+            writes |= 1 << dst;
+        }
+        IrOp::Saturating { dst, a, b, .. } => {
+            reads |= (1 << a) | (1 << b);
+            writes |= 1 << dst;
+        }
+        IrOp::Swap {
+            dst, src, address, ..
+        } => {
+            reads |= (1 << src) | base_of(address) | offset_reads(address);
+            writes |= 1 << dst;
+        }
+        IrOp::LoadDouble {
+            rt,
+            address,
+            writeback,
+            ..
+        } => {
+            reads |= base_of(address) | offset_reads(address);
+            writes |= (1 << rt) | (1 << (rt + 1));
+            if writeback && matches!(address, Address::Register { .. }) {
+                writes |= base_of(address);
+            }
+        }
+        IrOp::StoreDouble {
+            rt,
+            address,
+            writeback,
+            ..
+        } => {
+            // Both halves of the pair are reads: `strd` stores nothing back into them.
+            reads |= (1 << rt) | (1 << (rt + 1));
+            reads |= base_of(address) | offset_reads(address);
+            if writeback && matches!(address, Address::Register { .. }) {
+                writes |= base_of(address);
+            }
+        }
+        IrOp::ReadStatus { dst, .. } => writes |= 1 << dst,
+        // `MSR` names its source through `Value`, so it goes through the same marking as a jump.
+        IrOp::WriteStatus { src, .. } => mark(src, &mut reads),
         IrOp::Clz { dst, src } => {
             reads |= 1 << src;
             writes |= 1 << dst;
@@ -1974,11 +2183,49 @@ fn access(op: &IrOp) -> (u16, u16) {
                 writes |= base_of(address);
             }
         }
+        // An LDM reads the base and writes every listed register; an STM reads the base and every
+        // listed register and writes nothing but the base. Both used to fall into a conservative
+        // "touches everything" arm, which loaded sixteen registers a block did not use.
+        IrOp::LoadMultiple {
+            base,
+            regs,
+            writeback,
+            ..
+        } => {
+            reads |= 1 << base;
+            for r in 0..16u8 {
+                if regs & (1 << r) != 0 {
+                    writes |= 1 << r;
+                }
+            }
+            if writeback {
+                writes |= 1 << base;
+            }
+        }
+        IrOp::StoreMultiple {
+            base,
+            regs,
+            writeback,
+            ..
+        } => {
+            reads |= 1 << base;
+            for r in 0..16u8 {
+                if regs & (1 << r) != 0 {
+                    reads |= 1 << r;
+                }
+            }
+            if writeback {
+                writes |= 1 << base;
+            }
+        }
         IrOp::Jump { target } => mark(target, &mut reads),
         IrOp::BranchConditional { target, .. } => mark(target, &mut reads),
         IrOp::JumpExchange { target } => mark(target, &mut reads),
-        IrOp::Cond { .. } | IrOp::Nop => {}
-        _ => return (0xFFFF, 0xFFFF),
+        // A raise touches no register and, being a terminator, nothing follows it in the block.
+        // There is deliberately no catch-all arm: a new `IrOp` variant has to be answered here,
+        // and the answer is what keeps the prologue and epilogue honest about which registers a
+        // block reads and writes.
+        IrOp::Swi { .. } | IrOp::Breakpoint { .. } | IrOp::Cond { .. } | IrOp::Nop => {}
     }
     (reads, writes)
 }
@@ -2008,6 +2255,15 @@ fn offset_reads(address: Address) -> u16 {
 }
 
 struct Emitter {
+    /// The memory contract this module was compiled for; every address and every access guard
+    /// comes from it.
+    layout: WasmLayout,
+    /// The block's [`BasicBlock::op_pc`] table: the guest instruction behind each IR position.
+    ///
+    /// Needed because a side exit has to report the *instruction* that touched the bad address. An
+    /// empty table means the block does not know, and a guarded access then refuses to compile
+    /// rather than reporting the block start and calling it close enough.
+    op_pc: Vec<u32>,
     written: u16,
     returned: bool,
     /// The block's own PC when its body is wrapped in a `loop` for a self-loop:
@@ -2108,6 +2364,67 @@ impl Emitter {
         f.instruction(&Instruction::Select);
         f.instruction(&Instruction::LocalSet(u32::from(dst)));
         Ok(())
+    }
+
+    /// The instruction address behind `op` at position `index`, if emitting it could ever need one.
+    ///
+    /// Only an exit names an instruction: a side exit, a raise, a refusal from the engine. An
+    /// operation that merely writes a register or a flag cannot leave the region, and an access the
+    /// layout serves inline never tests anything — so those are emitted with a dummy address and a
+    /// block without an `op_pc` table can still carry them. Requiring the table for them would
+    /// refuse blocks that need no locator at all.
+    fn pc_for(&self, index: usize, op: &IrOp) -> Result<u32, Unsupported> {
+        if self.needs_pc(op) {
+            self.pc_at(index)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Whether emitting `op` could leave the region, and therefore has to say where it was.
+    fn needs_pc(&self, op: &IrOp) -> bool {
+        match op {
+            // A register-addressed access is guarded at run time. An absolute one is decided at
+            // translation time: folded into the load when a window covers it, and a side exit when
+            // none does — only the second case has to name the instruction.
+            IrOp::Load { address, size, .. } => match address {
+                Address::Register { .. } => true,
+                Address::Absolute(addr) => self
+                    .layout
+                    .window_covering(*addr, size.bytes(), false)
+                    .is_none(),
+            },
+            IrOp::Store { address, size, .. } => match address {
+                Address::Register { .. } => true,
+                Address::Absolute(addr) => self
+                    .layout
+                    .window_covering(*addr, size.bytes(), true)
+                    .is_none(),
+            },
+            // The double accesses guard their address unconditionally, absolute or not: a pair
+            // spans two words, so the guard has to see the range rather than one address.
+            IrOp::LoadDouble { .. } | IrOp::StoreDouble { .. } => true,
+            // Multi-register transfers are always base-register addressed and always guarded.
+            IrOp::LoadMultiple { .. } | IrOp::StoreMultiple { .. } => true,
+            // A raise stops at exactly this instruction for the host to serve.
+            IrOp::Swi { .. } | IrOp::Breakpoint { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The guest instruction behind IR position `index`.
+    ///
+    /// [`Unsupported`] when the block came without a complete table. A side exit has to name the
+    /// instruction it stopped at, and a guessed name sends the host to `step()` at an address the
+    /// interpreter never stopped at — the one failure this backend refuses to approximate. Every
+    /// block [`crate::block::translate`] produces carries a table matching `ops` item for item, and
+    /// so does every block derived from one (fusion, loop tails, batch splices); this arm is the
+    /// explicit refusal for a [`BasicBlock`] assembled by hand with an empty `op_pc`.
+    fn pc_at(&self, index: usize) -> Result<u32, Unsupported> {
+        self.op_pc
+            .get(index)
+            .copied()
+            .ok_or(Unsupported("block supplied without a complete op_pc table"))
     }
 
     fn hint(&mut self, f: &Function, value: u32) {
@@ -2295,11 +2612,28 @@ impl Emitter {
             if self.written & (1 << r) == 0 {
                 continue;
             }
-            f.instruction(&Instruction::I32Const(r_addr(r) as i32));
+            f.instruction(&Instruction::I32Const(self.layout.r_addr(r) as i32));
             f.instruction(&Instruction::LocalGet(r));
             f.instruction(&Instruction::I32Store(memarg(2)));
         }
-        f.instruction(&Instruction::I32Const(cpsr_addr() as i32));
+        f.instruction(&Instruction::I32Const(self.layout.cpsr_addr() as i32));
+        f.instruction(&Instruction::LocalGet(CPSR));
+        f.instruction(&Instruction::I32Store(memarg(2)));
+    }
+
+    /// Stores **every** register and the CPSR.
+    ///
+    /// The side-exit handler uses this instead of [`Self::epilogue`]: an access that leaves the
+    /// region may come before the block's first write to a register, and the host compares the
+    /// whole register file against what the interpreter leaves. `written` is an over-approximation
+    /// of the hot path, not a statement about which registers are meaningful mid-block.
+    fn spill_all(&self, f: &mut Function) {
+        for r in 0..16u32 {
+            f.instruction(&Instruction::I32Const(self.layout.r_addr(r) as i32));
+            f.instruction(&Instruction::LocalGet(r));
+            f.instruction(&Instruction::I32Store(memarg(2)));
+        }
+        f.instruction(&Instruction::I32Const(self.layout.cpsr_addr() as i32));
         f.instruction(&Instruction::LocalGet(CPSR));
         f.instruction(&Instruction::I32Store(memarg(2)));
     }
@@ -2328,6 +2662,23 @@ impl Emitter {
         f.instruction(&Instruction::I32Const(target as i32));
         f.instruction(&Instruction::LocalSet(RET));
         f.instruction(&Instruction::Br(self.nesting));
+    }
+
+    /// `SVC`/`BKPT`: leaves the marker the driver turns into an [`crate::ExceptionKind`] and exits
+    /// with PC at the raising instruction.
+    ///
+    /// PC stops **at** the instruction, not after it — the host advances it once it has served the
+    /// exception, and that is where the interpreter leaves PC too (`Execution`/`run_interpreted`
+    /// report `pc` unchanged for these). Everything the instruction left behind must be visible to
+    /// the host: the marker in the state area, the deferred flags in the CPSR, and the register file
+    /// via the epilogue — hence [`Self::branch_to`], which materializes before it branches.
+    fn emit_raise(&mut self, f: &mut Function, imm: u32, breakpoint: bool, pc: u32) {
+        let marker = (1u32 << 31) | ((breakpoint as u32) << 30) | (imm & 0x00FF_FFFF);
+        f.instruction(&Instruction::I32Const(self.layout.exception_addr() as i32));
+        f.instruction(&Instruction::I32Const(marker as i32));
+        f.instruction(&Instruction::I32Store(memarg(2)));
+        self.branch_to(f, pc);
+        self.returned = true;
     }
 
     fn emit_native_div(&mut self, f: &mut Function, helper: u32) -> Result<(), Unsupported> {
@@ -2444,6 +2795,37 @@ impl Emitter {
         Ok(())
     }
 
+    /// `BX`, `BLX`, and a `LDM`/`POP` that writes PC: bit 0 of the target selects the instruction set
+    /// and is cleared from the PC itself.
+    ///
+    /// The interpreter spells every one of those as an exchange, and it is the only place the `T`
+    /// flag ever moves — so the compiled path has to do the same. Without it a `bx lr` return lands
+    /// on an odd PC, and a `blx` into ARM code keeps running in Thumb.
+    fn emit_exchange(&mut self, f: &mut Function, target: Value) -> Result<(), Unsupported> {
+        self.materialize_simd(f);
+        self.materialize(f, F_ALL);
+        emit_value_into(f, target, T0)?;
+        // `T = target & 1`, everything else in the CPSR untouched. The CPSR is a local and the
+        // epilogue stores it, so writing the local is enough.
+        f.instruction(&Instruction::LocalGet(CPSR));
+        f.instruction(&Instruction::I32Const(!(Cpsr::T as i32)));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::I32Const(Cpsr::T.trailing_zeros() as i32));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::LocalSet(CPSR));
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::I32Const(!1));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalSet(RET));
+        f.instruction(&Instruction::Br(self.nesting));
+        self.returned = true;
+        Ok(())
+    }
+
     fn emit_range(
         &mut self,
         f: &mut Function,
@@ -2464,20 +2846,21 @@ impl Emitter {
                 return Ok(());
             }
             if self.merge_memory_guards
-                && let Some(run) = analyse_memory_run(&ops[i..])
+                && let Some(run) = analyse_memory_run(&ops[i..], self.layout.flat_merge_limit())
             {
                 let run_ops = &ops[i..i + run.len];
                 if self.simd_local.is_some()
                     && run.simd_copy.is_none()
                     && let Some(offset) = analyse_simd_copy_offset(run_ops)
                 {
-                    for op in &run_ops[..offset] {
-                        self.emit_memory_op(f, op, true)?;
+                    for (offset, op) in run_ops[..offset].iter().enumerate() {
+                        let pc = self.pc_at(base + i + offset)?;
+                        self.emit_memory_op(f, op, true, pc)?;
                     }
                     i += offset;
                     continue;
                 }
-                self.emit_memory_run(f, run_ops, &run)?;
+                self.emit_memory_run(f, run_ops, &run, base + i)?;
                 i += run.len;
                 continue;
             }
@@ -2536,7 +2919,8 @@ impl Emitter {
                         mask.get(base + i + 1).copied().unwrap_or(F_ALL)
                     });
                     let is_call = i > 0 && matches!(ops[i - 1], IrOp::Alu { dst: Some(14), .. });
-                    self.emit_op(f, op, need, is_call)?;
+                    let pc = self.pc_for(base + i, &op)?;
+                    self.emit_op(f, op, need, is_call, pc)?;
                     i += 1;
                 }
             }
@@ -2550,6 +2934,7 @@ impl Emitter {
         op: IrOp,
         need: u8,
         is_call: bool,
+        pc: u32,
     ) -> Result<(), Unsupported> {
         match op {
             IrOp::Nop => {}
@@ -2609,6 +2994,56 @@ impl Emitter {
                 f.instruction(&Instruction::I32Clz);
                 f.instruction(&Instruction::LocalSet(u32::from(dst)));
             }
+            IrOp::MulLong {
+                lo,
+                hi,
+                a,
+                b,
+                signed,
+                accumulate,
+                set_flags,
+            } => self.emit_multiply_long(f, lo, hi, a, b, signed, accumulate, set_flags, need),
+            IrOp::MulHalf {
+                dst,
+                addend,
+                a,
+                b,
+                a_high,
+                b_high,
+                long,
+                set_flags,
+            } => {
+                self.emit_multiply_half(f, dst, addend, a, b, a_high, b_high, long, set_flags, need)
+            }
+            IrOp::MulWordHalf {
+                dst,
+                addend,
+                a,
+                b,
+                b_high,
+                set_flags,
+            } => self.emit_multiply_word_half(f, dst, addend, a, b, b_high, set_flags, need),
+            IrOp::Saturating { op, dst, a, b } => self.emit_saturating(f, op, dst, a, b),
+            IrOp::Swap {
+                dst,
+                src,
+                address,
+                byte,
+            } => self.emit_swap(f, dst, src, address, byte, pc)?,
+            IrOp::LoadDouble {
+                rt,
+                address,
+                pre_index,
+                writeback,
+            } => self.emit_load_double(f, rt, address, pre_index, writeback, pc)?,
+            IrOp::StoreDouble {
+                rt,
+                address,
+                pre_index,
+                writeback,
+            } => self.emit_store_double(f, rt, address, pre_index, writeback, pc)?,
+            IrOp::ReadStatus { dst, spsr } => self.emit_read_status(f, dst, spsr),
+            IrOp::WriteStatus { src, mask, spsr } => self.emit_write_status(f, src, mask, spsr)?,
             IrOp::Load {
                 dst,
                 address,
@@ -2616,28 +3051,30 @@ impl Emitter {
                 signed,
                 pre_index,
                 writeback,
-            } => self.emit_load(f, dst, address, size, signed, pre_index, writeback, true)?,
+            } => self.emit_load(
+                f, dst, address, size, signed, pre_index, writeback, true, pc,
+            )?,
             IrOp::Store {
                 src,
                 address,
                 size,
                 pre_index,
                 writeback,
-            } => self.emit_store(f, src, address, size, pre_index, writeback, true)?,
+            } => self.emit_store(f, src, address, size, pre_index, writeback, true, pc)?,
             IrOp::LoadMultiple {
                 base,
                 regs,
                 add,
                 pre_index,
                 writeback,
-            } => self.emit_load_multiple(f, base, regs, add, pre_index, writeback)?,
+            } => self.emit_load_multiple(f, base, regs, add, pre_index, writeback, pc)?,
             IrOp::StoreMultiple {
                 base,
                 regs,
                 add,
                 pre_index,
                 writeback,
-            } => self.emit_store_multiple(f, base, regs, add, pre_index, writeback)?,
+            } => self.emit_store_multiple(f, base, regs, add, pre_index, writeback, pc)?,
             IrOp::Jump { target } => {
                 if is_call
                     && let Value::Imm(target) = target
@@ -2661,8 +3098,17 @@ impl Emitter {
                 self.nesting -= 1;
                 f.instruction(&Instruction::End);
             }
-            IrOp::JumpExchange { target } => self.return_with(f, target)?,
-            other => return Err(Unsupported(op_name(other))),
+            IrOp::JumpExchange { target } => self.emit_exchange(f, target)?,
+            // `SVC`/`BKPT`: the block writes the exception marker and leaves with PC at *this*
+            // instruction, so the driver reports the exception the interpreter would.
+            IrOp::Swi { imm } => self.emit_raise(f, imm, false, pc),
+            IrOp::Breakpoint { imm } => self.emit_raise(f, imm, true, pc),
+            // A `Cond` guard is expanded by `emit_range` before it reaches here. Refusing is the
+            // right answer if that ever stops being true: a guard compiled as an operation would
+            // drop the condition.
+            IrOp::Cond { .. } => {
+                return Err(Unsupported("conditional guard in the operation emitter"));
+            }
         }
         Ok(())
     }
@@ -2672,6 +3118,7 @@ impl Emitter {
         f: &mut Function,
         ops: &[IrOp],
         run: &MemoryRun,
+        base_index: usize,
     ) -> Result<(), Unsupported> {
         for (index, &(base, limit)) in run.bases.iter().enumerate() {
             f.instruction(&Instruction::LocalGet(u32::from(base)));
@@ -2688,14 +3135,15 @@ impl Emitter {
             && let Some(copy) = run.simd_copy
         {
             self.emit_simd_copy(f, copy, local);
-            for op in &ops[8..] {
-                self.emit_memory_op(f, op, false)?;
+            for (offset, op) in ops[8..].iter().enumerate() {
+                let pc = self.pc_at(base_index + 8 + offset)?;
+                self.emit_memory_op(f, op, false, pc)?;
             }
         } else if self.merge_memory_writebacks && !run.writeback.is_empty() {
             self.emit_post_index_run(f, ops, &run.writeback)?;
         } else {
             for op in ops {
-                self.emit_memory_op(f, op, false)?;
+                self.emit_memory_op(f, op, false, 0)?;
             }
         }
         self.nesting -= 1;
@@ -2704,8 +3152,9 @@ impl Emitter {
         self.materialize_simd(f);
         // Every cold access can fault, but they all share this one path-sensitive materialization.
         let pending_simd = self.pending_simd.take();
-        for op in ops {
-            self.emit_memory_op(f, op, true)?;
+        for (offset, op) in ops.iter().enumerate() {
+            let pc = self.pc_at(base_index + offset)?;
+            self.emit_memory_op(f, op, true, pc)?;
         }
         self.pending_simd = pending_simd;
         self.nesting -= 1;
@@ -2825,6 +3274,7 @@ impl Emitter {
         f: &mut Function,
         op: &IrOp,
         check_bounds: bool,
+        pc: u32,
     ) -> Result<(), Unsupported> {
         match *op {
             IrOp::Load {
@@ -2843,6 +3293,7 @@ impl Emitter {
                 pre_index,
                 writeback,
                 check_bounds,
+                pc,
             ),
             IrOp::Store {
                 src,
@@ -2850,11 +3301,21 @@ impl Emitter {
                 size,
                 pre_index,
                 writeback,
-            } => self.emit_store(f, src, address, size, pre_index, writeback, check_bounds),
+            } => self.emit_store(
+                f,
+                src,
+                address,
+                size,
+                pre_index,
+                writeback,
+                check_bounds,
+                pc,
+            ),
             _ => unreachable!("memory run contains a non-memory operation"),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_load(
         &mut self,
         f: &mut Function,
@@ -2865,15 +3326,39 @@ impl Emitter {
         pre_index: bool,
         writeback: bool,
         check_bounds: bool,
+        pc: u32,
     ) -> Result<(), Unsupported> {
         // `[base]` alone is the common case: the offset folds into the load.
         let extra = emit_address(f, address, pre_index, writeback)?;
+        if check_bounds {
+            match address {
+                // A PC-relative literal is folded into an absolute address at translation time, so
+                // whether it is serviceable is a compile-time question. Inside a window it needs no
+                // run-time guard at all — the address is a constant, so there is nothing to test.
+                // Outside every window the access is a side exit *at this instruction*, not a
+                // refusal: the host has to serve that address anyway (MMIO, an unmapped page, a
+                // watchpoint), and refusing would cost the block every *other* instruction in it.
+                Address::Absolute(addr) => {
+                    if self
+                        .layout
+                        .window_covering(addr, size.bytes(), false)
+                        .is_none()
+                    {
+                        // `T0` already holds the constant and `extra` is zero for an absolute
+                        // address, so the record carries the address the access would have touched.
+                        self.side_exit_unconditional(f, size, extra, false, pc);
+                        return Ok(());
+                    }
+                }
+                Address::Register { .. } => self.guard_access(f, size, extra, false, pc)?,
+            }
+        }
+        // **After** the guard, never before: on a side exit the interpreter leaves the base register
+        // untouched (it writes back only after a successful access), so committing the writeback
+        // first would hand the host a register file the interpreter never produces.
         if writeback && let Address::Register { base, .. } = address {
             f.instruction(&Instruction::LocalGet(T1));
             f.instruction(&Instruction::LocalSet(u32::from(base)));
-        }
-        if check_bounds {
-            self.bounds_check(f, size, extra)?;
         }
 
         f.instruction(&Instruction::LocalGet(T0));
@@ -2897,6 +3382,7 @@ impl Emitter {
         f.instruction(&Instruction::LocalSet(u32::from(dst)));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_store(
         &mut self,
         f: &mut Function,
@@ -2906,18 +3392,49 @@ impl Emitter {
         pre_index: bool,
         writeback: bool,
         check_bounds: bool,
+        pc: u32,
     ) -> Result<(), Unsupported> {
         let extra = emit_address(f, address, pre_index, writeback)?;
+        if check_bounds {
+            match address {
+                // A store needs a *writable* window. Inside one it is inlined unguarded like a
+                // load; outside every writable window it is a side exit, because the host has to
+                // see the write (a watchpoint, an MMIO register) and the interpreter would perform
+                // it behind the host's back.
+                Address::Absolute(addr) => {
+                    if self
+                        .layout
+                        .window_covering(addr, size.bytes(), true)
+                        .is_none()
+                    {
+                        self.side_exit_unconditional(f, size, extra, true, pc);
+                        return Ok(());
+                    }
+                }
+                Address::Register { .. } => self.guard_access(f, size, extra, true, pc)?,
+            }
+        }
+        // The stored value is read **before** the writeback, exactly as the interpreter does
+        // (`str r0, [r0], #4` stores the old r0). The base is one of the locals, so the read has to
+        // be pinned in a temp first when the two coincide.
+        let value = if writeback && matches!(address, Address::Register { base, .. } if base == src)
+        {
+            f.instruction(&Instruction::LocalGet(u32::from(src)));
+            f.instruction(&Instruction::LocalSet(T5));
+            Some(T5)
+        } else {
+            None
+        };
         if writeback && let Address::Register { base, .. } = address {
             f.instruction(&Instruction::LocalGet(T1));
             f.instruction(&Instruction::LocalSet(u32::from(base)));
         }
-        if check_bounds {
-            self.bounds_check(f, size, extra)?;
-        }
 
         f.instruction(&Instruction::LocalGet(T0));
-        f.instruction(&Instruction::LocalGet(u32::from(src)));
+        match value {
+            Some(temp) => f.instruction(&Instruction::LocalGet(temp)),
+            None => f.instruction(&Instruction::LocalGet(u32::from(src))),
+        };
         Self::emit_store_mem(f, size, extra);
         Ok(())
     }
@@ -2973,6 +3490,7 @@ impl Emitter {
         f.instruction(&Instruction::LocalSet(u32::from(base)));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_load_multiple(
         &mut self,
         f: &mut Function,
@@ -2981,13 +3499,16 @@ impl Emitter {
         add: bool,
         pre_index: bool,
         writeback: bool,
+        pc: u32,
     ) -> Result<(), Unsupported> {
         Self::emit_multiple_start(f, base, regs, add, pre_index);
         for index in 0..16u8 {
             if regs & (1 << index) == 0 {
                 continue;
             }
-            self.bounds_check(f, MemSize::U32, 0)?;
+            // One guard per element: a side exit on the fourth word leaves the first three registers
+            // written and the base untouched, which is exactly the interpreter's partial effect.
+            self.guard_access(f, MemSize::U32, 0, false, pc)?;
             f.instruction(&Instruction::LocalGet(T0));
             Self::emit_load_mem(f, index, MemSize::U32, false, 0);
             f.instruction(&Instruction::LocalGet(T0));
@@ -2999,6 +3520,7 @@ impl Emitter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_store_multiple(
         &mut self,
         f: &mut Function,
@@ -3007,13 +3529,14 @@ impl Emitter {
         add: bool,
         pre_index: bool,
         writeback: bool,
+        pc: u32,
     ) -> Result<(), Unsupported> {
         Self::emit_multiple_start(f, base, regs, add, pre_index);
         for index in 0..16u8 {
             if regs & (1 << index) == 0 {
                 continue;
             }
-            self.bounds_check(f, MemSize::U32, 0)?;
+            self.guard_access(f, MemSize::U32, 0, true, pc)?;
             f.instruction(&Instruction::LocalGet(T0));
             f.instruction(&Instruction::LocalGet(u32::from(index)));
             Self::emit_store_mem(f, MemSize::U32, 0);
@@ -3026,34 +3549,721 @@ impl Emitter {
         Ok(())
     }
 
-    /// Guards one access against the RAM window: outside it control leaves for
-    /// the block's shared, out-of-line fault handler. `extra` is the static offset
-    /// folded into the memory argument, so the check must allow for it.
+    /// Guards one access against the declared windows: inside one, the access is inlined; outside
+    /// every one, control leaves the region through the block's shared side-exit handler.
     ///
-    /// Four instructions inline; the store of the fault flag exists once per block
-    /// instead of once per access.
-    fn bounds_check(
+    /// `extra` is the static offset already folded into the memory argument, so the check allows for
+    /// it. `write` asks for a *writable* window, which is how a watchpointed or ROM page stays out of
+    /// reach of a store. `pc` is the guest instruction this access belongs to — the side-exit record
+    /// reports it, and it is what makes the exit instruction-exact instead of block-exact.
+    ///
+    /// **The address in `T0` is rebased onto the window that matched**, because a window's host
+    /// offset need not equal its guest base (the planner packs them page-aligned, so the second
+    /// window is usually somewhere else entirely). That rebase is the difference between "inlined"
+    /// and "reads the wrong bytes", and it is why the guard cannot be a plain OR of compares when
+    /// the windows are not identity-mapped.
+    ///
+    /// Two shapes:
+    ///
+    /// * every window identity-mapped (`host_offset == guest_base`) — a branchless chain of
+    ///   OR-ed `(addr - base) <= len - width - extra` compares, then one `if` for the miss;
+    /// * otherwise — one `if` per window that rebases `T0` and leaves for the access, then the miss
+    ///   path. More branches, but only the windows that can actually match are emitted, which for a
+    ///   real host is one or two.
+    ///
+    /// The effective address must be in `T0`; `T0` comes back rebased onto the window that matched,
+    /// and `T3`/`T4` are clobbered. `T1` is **not** touched, which is what lets a caller keep a
+    /// writeback value there across two guards (see [`Emitter::emit_load_double`]).
+    fn guard_access(
         &mut self,
         f: &mut Function,
         size: MemSize,
         extra: u32,
+        write: bool,
+        pc: u32,
     ) -> Result<(), Unsupported> {
-        // A fault leaves the block mid-way, so whatever is still pending has to be in the CPSR
-        // before the check: the host sees `state.cpsr` after the fault. Emits nothing when the
-        // block has no pending write at this point, which is the common case (kernels load and
-        // store before the flags are touched).
+        // An access that leaves the region mid-way has to hand the host the CPSR the interpreter
+        // would leave, so whatever is still only in the deferred tuple goes out first. Emits
+        // nothing when the block has no pending write at this point, which is the common case.
         self.materialize_simd(f);
         self.materialize(f, F_ALL);
-        f.instruction(&Instruction::LocalGet(T0));
-        f.instruction(&Instruction::I32Const(
-            (RAM_SIZE - size.bytes() - extra) as i32,
-        ));
-        f.instruction(&Instruction::I32GtU);
-        self.hint(f, 0);
-        // Depth: the enclosing `if` scopes, then the exit block, then the fault
-        // block that wraps it.
-        f.instruction(&Instruction::BrIf(self.nesting + 1));
+
+        let width = size.bytes();
+        // Which windows could serve this access at all is decided at compile time: a read-only
+        // window costs nothing on a load, and a window too small for this width is skipped.
+        let mut candidates: Vec<(WasmWindow, u32)> = Vec::new();
+        for window in self.layout.declared() {
+            if write && !window.writable {
+                continue;
+            }
+            let need = width + extra;
+            if window.len < need {
+                continue;
+            }
+            let limit = window.len - need;
+            candidates.push((window, limit));
+        }
+        if candidates.is_empty() {
+            // No window can serve this access in any run — a store against read-only windows, or an
+            // address space with no windows at all. The access is a side exit by construction:
+            // emit it as one, unconditionally, rather than refusing the block. Refusing would put
+            // the interpreter in charge, and the interpreter would complete the store behind the
+            // host's back, which is precisely what a watchpointed window must not allow.
+            self.side_exit_unconditional(f, size, extra, write, pc);
+            return Ok(());
+        }
+
+        if candidates
+            .iter()
+            .all(|(window, _)| window.host_offset == window.guest_base)
+        {
+            // Identity-mapped: the address needs no rebase, so the hit test folds into one boolean.
+            for (emitted, (window, limit)) in candidates.iter().enumerate() {
+                f.instruction(&Instruction::LocalGet(T0));
+                f.instruction(&Instruction::I32Const(window.guest_base as i32));
+                f.instruction(&Instruction::I32Sub);
+                f.instruction(&Instruction::LocalSet(T3));
+                f.instruction(&Instruction::LocalGet(T3));
+                f.instruction(&Instruction::I32Const(*limit as i32));
+                f.instruction(&Instruction::I32LeU);
+                if emitted == 0 {
+                    f.instruction(&Instruction::LocalSet(T4));
+                } else {
+                    f.instruction(&Instruction::LocalGet(T4));
+                    f.instruction(&Instruction::I32Or);
+                    f.instruction(&Instruction::LocalSet(T4));
+                }
+            }
+            f.instruction(&Instruction::LocalGet(T4));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            self.nesting += 1;
+            self.side_exit_record(f, size, extra, write, pc);
+            f.instruction(&Instruction::Br(self.nesting + 1));
+            self.nesting -= 1;
+            f.instruction(&Instruction::End);
+            return Ok(());
+        }
+
+        // Paged windows: try each, and let the winner rebase `T0` and leave for the access.
+        f.instruction(&Instruction::Block(BlockType::Empty)); // WINDOWS
+        self.nesting += 1;
+        for (window, limit) in &candidates {
+            f.instruction(&Instruction::LocalGet(T0));
+            f.instruction(&Instruction::I32Const(window.guest_base as i32));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(T3));
+            f.instruction(&Instruction::LocalGet(T3));
+            f.instruction(&Instruction::I32Const(*limit as i32));
+            f.instruction(&Instruction::I32LeU);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // Depth 1 is WINDOWS: this leaves both the `if` and the enclosing block, so the access
+            // that follows the `End` below runs with a rebased address.
+            //
+            // `T3` is already relative to the window (`T0 - guest_base`), so the linear address is
+            // `T3 + host_offset` — **not** `T0 + (host_offset - guest_base)`, which is the same
+            // number only when the window is identity-mapped.
+            f.instruction(&Instruction::LocalGet(T3));
+            f.instruction(&Instruction::I32Const(window.host_offset as i32));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(T0));
+            f.instruction(&Instruction::Br(1));
+            f.instruction(&Instruction::End);
+        }
+        // Nothing matched.
+        self.side_exit_record(f, size, extra, write, pc);
+        f.instruction(&Instruction::Br(self.nesting + 1));
+        self.nesting -= 1;
+        f.instruction(&Instruction::End);
         Ok(())
+    }
+
+    /// The cold half of a side exit: write the record, park the instruction's PC in `XP`, and let
+    /// the caller branch to the block's shared handler.
+    /// Leaves the region at `pc` with a side-exit record, without consulting any window.
+    ///
+    /// For accesses that are a side exit by construction: no declared window could ever serve them
+    /// (a store against read-only windows, an address space with none), or the address is a
+    /// translation-time constant that no window covers. Refusing the block instead would put the
+    /// interpreter in charge, and the interpreter would complete the access behind the host's
+    /// back — which is exactly what a watchpointed page must not allow.
+    ///
+    /// The deferred flag tuple goes out first: the host is owed the `CPSR` the instructions before
+    /// this one leave behind, not the one from before the block.
+    fn side_exit_unconditional(
+        &mut self,
+        f: &mut Function,
+        size: MemSize,
+        extra: u32,
+        write: bool,
+        pc: u32,
+    ) {
+        self.materialize_simd(f);
+        self.materialize(f, F_ALL);
+        self.nesting += 1;
+        self.side_exit_record(f, size, extra, write, pc);
+        f.instruction(&Instruction::Br(self.nesting + 1));
+        self.nesting -= 1;
+    }
+
+    fn side_exit_record(&self, f: &mut Function, size: MemSize, extra: u32, write: bool, pc: u32) {
+        f.instruction(&Instruction::I32Const(self.layout.exit_pc_addr() as i32));
+        f.instruction(&Instruction::I32Const(pc as i32));
+        f.instruction(&Instruction::I32Store(memarg(2)));
+        f.instruction(&Instruction::I32Const(self.layout.exit_addr_addr() as i32));
+        f.instruction(&Instruction::LocalGet(T0));
+        if extra != 0 {
+            // `emit_address` folds a static offset into the memory argument, so T0 holds the base:
+            // the record owes the host the address the access actually touched.
+            f.instruction(&Instruction::I32Const(extra as i32));
+            f.instruction(&Instruction::I32Add);
+        }
+        f.instruction(&Instruction::I32Store(memarg(2)));
+        f.instruction(&Instruction::I32Const(self.layout.exit_info_addr() as i32));
+        f.instruction(&Instruction::I32Const(
+            exit_info(width_code(size), write, false) as i32,
+        ));
+        f.instruction(&Instruction::I32Store(memarg(2)));
+        f.instruction(&Instruction::I32Const(self.layout.status_addr() as i32));
+        f.instruction(&Instruction::I32Const(STATUS_SIDE_EXIT as i32));
+        f.instruction(&Instruction::I32Store(memarg(2)));
+        f.instruction(&Instruction::I32Const(pc as i32));
+        f.instruction(&Instruction::LocalSet(XP));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The shapes that are not about a single inlined access. They are methods rather than inline
+    // arms because each has an *order* to get right — which register is read before which write,
+    // and where a flag write lands — and that order is the whole correctness argument.
+    // -----------------------------------------------------------------------------------------
+
+    /// Adds a static offset that [`emit_address`] left out of `T0` back into it.
+    ///
+    /// A single access can keep that offset in the memory argument; the double accesses cannot,
+    /// because they have to reason about a *range* of addresses, and the guard has to see the
+    /// address the access will really touch.
+    fn fold_static_offset(&self, f: &mut Function, extra: u32) {
+        if extra == 0 {
+            return;
+        }
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::I32Const(extra as i32));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(T0));
+    }
+
+    /// `UMULL`/`UMULLS`/`SMULL`/`SMULLS`/`UMLAL`/`SMLAL`: a full 64-bit product into `lo`/`hi`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_multiply_long(
+        &mut self,
+        f: &mut Function,
+        lo: u8,
+        hi: u8,
+        a: u8,
+        b: u8,
+        signed: bool,
+        accumulate: bool,
+        set_flags: bool,
+        need: u8,
+    ) {
+        let extend = if signed {
+            Instruction::I64ExtendI32S
+        } else {
+            Instruction::I64ExtendI32U
+        };
+        f.instruction(&Instruction::LocalGet(u32::from(a)));
+        f.instruction(&extend);
+        f.instruction(&Instruction::LocalGet(u32::from(b)));
+        f.instruction(&extend);
+        f.instruction(&Instruction::I64Mul);
+        if accumulate {
+            // `((u64) RdHi << 32) | RdLo`, added to the product's bits. The addition is on the same
+            // two's-complement pattern either way, which is why a signed product accumulates into
+            // an unsigned accumulator without a separate path.
+            f.instruction(&Instruction::LocalGet(u32::from(hi)));
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::I64Const(32));
+            f.instruction(&Instruction::I64Shl);
+            f.instruction(&Instruction::LocalGet(u32::from(lo)));
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::I64Or);
+            f.instruction(&Instruction::I64Add);
+        }
+        f.instruction(&Instruction::LocalSet(SQ));
+        // RdLo then RdHi, the interpreter's order: a host replaying the instruction through `step`
+        // would see that order if the pair aliased.
+        f.instruction(&Instruction::LocalGet(SQ));
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::LocalSet(u32::from(lo)));
+        f.instruction(&Instruction::LocalGet(SQ));
+        f.instruction(&Instruction::I64Const(32));
+        f.instruction(&Instruction::I64ShrU);
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::LocalSet(u32::from(hi)));
+        if !set_flags {
+            return;
+        }
+        // N is bit 31 of RdHi and Z is "both halves are zero", so neither can come out of the
+        // 32-bit `merge_flags` the rest of the emitter uses. The write goes into the CPSR directly,
+        // and the deferred tuple is emptied first: it describes an *older* instruction and would
+        // otherwise be merged over this one at the next exit.
+        self.materialize(f, F_ALL);
+        self.pending = None;
+        let bits = cpsr_bits(need) & (Cpsr::N | Cpsr::Z);
+        if bits == 0 {
+            return;
+        }
+        f.instruction(&Instruction::LocalGet(CPSR));
+        f.instruction(&Instruction::I32Const(!bits as i32));
+        f.instruction(&Instruction::I32And);
+        if bits & Cpsr::N != 0 {
+            f.instruction(&Instruction::LocalGet(u32::from(hi)));
+            f.instruction(&Instruction::I32Const(Cpsr::N as i32));
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::I32Or);
+        }
+        if bits & Cpsr::Z != 0 {
+            f.instruction(&Instruction::LocalGet(u32::from(lo)));
+            f.instruction(&Instruction::LocalGet(u32::from(hi)));
+            f.instruction(&Instruction::I32Or);
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::I32Const(30));
+            f.instruction(&Instruction::I32Shl);
+            f.instruction(&Instruction::I32Or);
+        }
+        f.instruction(&Instruction::LocalSet(CPSR));
+    }
+
+    /// Puts the sign-extended `high`/`low` half of `reg` into `dest`.
+    fn emit_signed_half(f: &mut Function, reg: u8, high: bool, dest: u32) {
+        f.instruction(&Instruction::LocalGet(u32::from(reg)));
+        f.instruction(&Instruction::I32Const(16));
+        if high {
+            f.instruction(&Instruction::I32ShrS);
+        } else {
+            f.instruction(&Instruction::I32Shl);
+            f.instruction(&Instruction::I32Const(16));
+            f.instruction(&Instruction::I32ShrS);
+        }
+        f.instruction(&Instruction::LocalSet(dest));
+    }
+
+    /// Sets `CPSR.Q` when `base + product` overflows `i32`.
+    ///
+    /// This is how `SMLAxy`/`SMLAWy` report a saturating accumulation: the product is at most 30
+    /// bits, so the addition is the only place an overflow can come from. Q is not part of NZCV and
+    /// never goes through the deferred tuple, so writing it here cannot disturb a later read.
+    fn emit_q_on_add_overflow(f: &mut Function, base: u32, product: u32, result: u32) {
+        f.instruction(&Instruction::LocalGet(base));
+        f.instruction(&Instruction::LocalGet(result));
+        f.instruction(&Instruction::I32Xor);
+        f.instruction(&Instruction::LocalGet(product));
+        f.instruction(&Instruction::LocalGet(result));
+        f.instruction(&Instruction::I32Xor);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32ShrS);
+        // All ones when it overflowed, zero otherwise; masking with the Q bit's position turns that
+        // straight into "set Q", so there is no branch here.
+        f.instruction(&Instruction::I32Const(Cpsr::Q as i32));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalGet(CPSR));
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::LocalSet(CPSR));
+    }
+
+    /// `SMLAxy`/`SMULxy`/`SMLALxy`: a 16-bit by 16-bit product, added to a 32-bit addend or to a
+    /// 64-bit accumulator pair.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_multiply_half(
+        &mut self,
+        f: &mut Function,
+        dst: u8,
+        addend: Option<u8>,
+        a: u8,
+        b: u8,
+        a_high: bool,
+        b_high: bool,
+        long: bool,
+        set_flags: bool,
+        need: u8,
+    ) {
+        Self::emit_signed_half(f, a, a_high, T5);
+        Self::emit_signed_half(f, b, b_high, T6);
+        f.instruction(&Instruction::LocalGet(T5));
+        f.instruction(&Instruction::LocalGet(T6));
+        f.instruction(&Instruction::I32Mul);
+        f.instruction(&Instruction::LocalSet(T5)); // the product, at most 30 bits wide
+        if long {
+            f.instruction(&Instruction::LocalGet(u32::from(dst + 1)));
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::I64Const(32));
+            f.instruction(&Instruction::I64Shl);
+            f.instruction(&Instruction::LocalGet(u32::from(dst)));
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::I64Or);
+            f.instruction(&Instruction::LocalGet(T5));
+            f.instruction(&Instruction::I64ExtendI32S);
+            f.instruction(&Instruction::I64Add);
+            f.instruction(&Instruction::LocalSet(SQ));
+            f.instruction(&Instruction::LocalGet(SQ));
+            f.instruction(&Instruction::I32WrapI64);
+            f.instruction(&Instruction::LocalSet(u32::from(dst)));
+            f.instruction(&Instruction::LocalGet(SQ));
+            f.instruction(&Instruction::I64Const(32));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I32WrapI64);
+            f.instruction(&Instruction::LocalSet(u32::from(dst + 1)));
+            // The long form sets no flags at all (the interpreter's `if long` branch never touches
+            // the CPSR), so there is nothing left to do.
+            return;
+        }
+        // The addend is read twice — once to add, once to test the overflow — and `dst` is written
+        // only after both, so an aliasing `Ra == Rd` still sees the value from before the
+        // instruction.
+        match addend {
+            Some(acc) => f.instruction(&Instruction::LocalGet(u32::from(acc))),
+            None => f.instruction(&Instruction::I32Const(0)),
+        };
+        f.instruction(&Instruction::LocalGet(T5));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(T7));
+        if let Some(acc) = addend {
+            Self::emit_q_on_add_overflow(f, u32::from(acc), T5, T7);
+        }
+        if set_flags {
+            self.materialize(f, F_ALL);
+            self.pending = None;
+            merge_flags(f, T7, None, None, cpsr_bits(need) & (Cpsr::N | Cpsr::Z));
+        }
+        f.instruction(&Instruction::LocalGet(T7));
+        f.instruction(&Instruction::LocalSet(u32::from(dst)));
+    }
+
+    /// `SMLAWy`/`SMULWy`: the top 32 bits of `Rn * Rm.y`, added to a 32-bit addend.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_multiply_word_half(
+        &mut self,
+        f: &mut Function,
+        dst: u8,
+        addend: Option<u8>,
+        a: u8,
+        b: u8,
+        b_high: bool,
+        set_flags: bool,
+        need: u8,
+    ) {
+        f.instruction(&Instruction::LocalGet(u32::from(a)));
+        f.instruction(&Instruction::I64ExtendI32S);
+        Self::emit_signed_half(f, b, b_high, T6);
+        f.instruction(&Instruction::LocalGet(T6));
+        f.instruction(&Instruction::I64ExtendI32S);
+        f.instruction(&Instruction::I64Mul);
+        // The shift happens in 64 bits, before the truncation: shifting the wrapped 32-bit product
+        // would drop the bits the ARM semantics ask for.
+        f.instruction(&Instruction::I64Const(16));
+        f.instruction(&Instruction::I64ShrS);
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::LocalSet(T5));
+        match addend {
+            Some(acc) => f.instruction(&Instruction::LocalGet(u32::from(acc))),
+            None => f.instruction(&Instruction::I32Const(0)),
+        };
+        f.instruction(&Instruction::LocalGet(T5));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(T7));
+        if let Some(acc) = addend {
+            Self::emit_q_on_add_overflow(f, u32::from(acc), T5, T7);
+        }
+        if set_flags {
+            self.materialize(f, F_ALL);
+            self.pending = None;
+            merge_flags(f, T7, None, None, cpsr_bits(need) & (Cpsr::N | Cpsr::Z));
+        }
+        f.instruction(&Instruction::LocalGet(T7));
+        f.instruction(&Instruction::LocalSet(u32::from(dst)));
+    }
+
+    /// `QADD`/`QSUB`/`QDADD`/`QDSUB`: signed saturating arithmetic, setting Q on any saturation.
+    fn emit_saturating(&mut self, f: &mut Function, op: SatOp, dst: u8, a: u8, b: u8) {
+        // Rn first, Rm second: the IR calls them `a` and `b`, and the executor's `Rd = Rm ± Rn`
+        // means `b` is the one that keeps its sign on saturation.
+        f.instruction(&Instruction::LocalGet(u32::from(a)));
+        f.instruction(&Instruction::LocalSet(T5)); // Rn
+        f.instruction(&Instruction::LocalGet(u32::from(b)));
+        f.instruction(&Instruction::LocalSet(T6)); // Rm
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(T2)); // Q accumulator: zero or all ones
+        match op {
+            SatOp::Add => Self::emit_saturated(f, true, T6, T5, T7),
+            SatOp::Sub => Self::emit_saturated(f, false, T6, T5, T7),
+            // `QDADD` is `sat(Rm + sat(2 * Rn))`: the doubling saturates on its own, and either
+            // step can raise Q.
+            SatOp::DoubleAdd => {
+                Self::emit_saturated(f, true, T5, T5, T4);
+                Self::emit_saturated(f, true, T6, T4, T7);
+            }
+            SatOp::DoubleSub => {
+                Self::emit_saturated(f, true, T5, T5, T4);
+                Self::emit_saturated(f, false, T6, T4, T7);
+            }
+        }
+        f.instruction(&Instruction::LocalGet(T7));
+        f.instruction(&Instruction::LocalSet(u32::from(dst)));
+        f.instruction(&Instruction::LocalGet(T2));
+        f.instruction(&Instruction::I32Const(Cpsr::Q as i32));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalGet(CPSR));
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::LocalSet(CPSR));
+    }
+
+    /// `out = x ± y` with saturation, and "it overflowed" (zero or all ones) OR-ed into `T2`.
+    ///
+    /// `x`, `y` and `out` are local indices, and `out` must differ from both.
+    fn emit_saturated(f: &mut Function, add: bool, x: u32, y: u32, out: u32) {
+        f.instruction(&Instruction::LocalGet(x));
+        f.instruction(&Instruction::LocalGet(y));
+        f.instruction(&if add {
+            Instruction::I32Add
+        } else {
+            Instruction::I32Sub
+        });
+        f.instruction(&Instruction::LocalSet(T1)); // the wrapped result
+        // Overflow means the operands' signs agree with each other and disagree with the result's.
+        // A subtraction compares the subtrahend against the minuend, not against the result.
+        if add {
+            f.instruction(&Instruction::LocalGet(x));
+            f.instruction(&Instruction::LocalGet(T1));
+            f.instruction(&Instruction::I32Xor);
+            f.instruction(&Instruction::LocalGet(y));
+            f.instruction(&Instruction::LocalGet(T1));
+            f.instruction(&Instruction::I32Xor);
+        } else {
+            f.instruction(&Instruction::LocalGet(x));
+            f.instruction(&Instruction::LocalGet(y));
+            f.instruction(&Instruction::I32Xor);
+            f.instruction(&Instruction::LocalGet(x));
+            f.instruction(&Instruction::LocalGet(T1));
+            f.instruction(&Instruction::I32Xor);
+        }
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32ShrS);
+        f.instruction(&Instruction::LocalSet(T3)); // zero or all ones
+        // The saturation value is `(x >> 31) ^ i32::MAX`: all ones for a negative `x` gives
+        // `i32::MIN`, zero gives `i32::MAX`. That covers both directions of both operations,
+        // including `sat_sub(0, i32::MIN)`, which saturates up rather than down.
+        f.instruction(&Instruction::LocalGet(x));
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32ShrS);
+        f.instruction(&Instruction::I32Const(0x7fff_ffff));
+        f.instruction(&Instruction::I32Xor);
+        f.instruction(&Instruction::LocalGet(T1));
+        f.instruction(&Instruction::LocalGet(T3));
+        f.instruction(&Instruction::Select);
+        f.instruction(&Instruction::LocalSet(out));
+        f.instruction(&Instruction::LocalGet(T2));
+        f.instruction(&Instruction::LocalGet(T3));
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::LocalSet(T2));
+    }
+
+    /// `SWP`/`SWPB`: read, write, and hand the old value to `dst`.
+    fn emit_swap(
+        &mut self,
+        f: &mut Function,
+        dst: u8,
+        src: u8,
+        address: Address,
+        byte: bool,
+        pc: u32,
+    ) -> Result<(), Unsupported> {
+        let size = if byte { MemSize::U8 } else { MemSize::U32 };
+        // `SWP` has no writeback, and its own address operand is the bare base register.
+        let extra = emit_address(f, address, true, false)?;
+        self.fold_static_offset(f, extra);
+        // One guard covers both halves: same address, same width, so an inlined read means an
+        // inlined write. A read-only window refuses here, which is exactly what keeps a
+        // watchpointed page out of reach of the store.
+        self.guard_access(f, size, 0, true, pc)?;
+        let (load, store) = if byte {
+            (
+                Instruction::I32Load8U(memarg(0)),
+                Instruction::I32Store8(memarg(0)),
+            )
+        } else {
+            (
+                Instruction::I32Load(memarg(2)),
+                Instruction::I32Store(memarg(2)),
+            )
+        };
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&load);
+        f.instruction(&Instruction::LocalSet(T5)); // the value that was there
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::LocalGet(u32::from(src)));
+        f.instruction(&store);
+        // The store happens before `dst` is written, which is the interpreter's order: an
+        // `swp r0, r0, [r1]` leaves memory holding the old r0 and r0 holding the old memory word.
+        f.instruction(&Instruction::LocalGet(T5));
+        f.instruction(&Instruction::LocalSet(u32::from(dst)));
+        Ok(())
+    }
+
+    /// `LDRD`: two consecutive words into `rt` and `rt + 1`.
+    fn emit_load_double(
+        &mut self,
+        f: &mut Function,
+        rt: u8,
+        address: Address,
+        pre_index: bool,
+        writeback: bool,
+        pc: u32,
+    ) -> Result<(), Unsupported> {
+        let extra = emit_address(f, address, pre_index, writeback)?;
+        self.fold_static_offset(f, extra);
+        // Both guards test a *guest* address, and the first one rebases `T0` onto the window it
+        // matched, so the guest address is parked in `T7` before the first access and the second
+        // word's address is derived from it.
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::LocalSet(T7));
+        f.instruction(&Instruction::LocalGet(T7));
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(T6));
+        self.guard_access(f, MemSize::U32, 0, false, pc)?;
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::I32Load(memarg(2)));
+        f.instruction(&Instruction::LocalSet(T5)); // low
+        f.instruction(&Instruction::LocalGet(T6));
+        f.instruction(&Instruction::LocalSet(T0));
+        self.guard_access(f, MemSize::U32, 0, false, pc)?;
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::I32Load(memarg(2)));
+        f.instruction(&Instruction::LocalSet(T6)); // high
+        // The writeback comes **before** the pair, which is the interpreter's order: `ldrd r0, [r1]`
+        // writes r1 (the base) and then overwrites it with the high word. Nothing is written until
+        // both halves are known to be serviceable, so a side exit on the second word still hands the
+        // host the state from *before* the instruction.
+        if writeback && let Address::Register { base, .. } = address {
+            f.instruction(&Instruction::LocalGet(T1));
+            f.instruction(&Instruction::LocalSet(u32::from(base)));
+        }
+        f.instruction(&Instruction::LocalGet(T5));
+        f.instruction(&Instruction::LocalSet(u32::from(rt)));
+        f.instruction(&Instruction::LocalGet(T6));
+        f.instruction(&Instruction::LocalSet(u32::from(rt + 1)));
+        Ok(())
+    }
+
+    /// `STRD`: `rt` and `rt + 1` to two consecutive words.
+    fn emit_store_double(
+        &mut self,
+        f: &mut Function,
+        rt: u8,
+        address: Address,
+        pre_index: bool,
+        writeback: bool,
+        pc: u32,
+    ) -> Result<(), Unsupported> {
+        // The pair is read before the address is even computed, which is what makes `strd r0, [r0]`
+        // store the old r0 and the old r1.
+        f.instruction(&Instruction::LocalGet(u32::from(rt)));
+        f.instruction(&Instruction::LocalSet(T5)); // low
+        f.instruction(&Instruction::LocalGet(u32::from(rt + 1)));
+        f.instruction(&Instruction::LocalSet(T7)); // high
+        let extra = emit_address(f, address, pre_index, writeback)?;
+        self.fold_static_offset(f, extra);
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::LocalSet(T6)); // the guest address
+        // Both guards run before either store: a side exit has to leave memory exactly as the
+        // instruction found it, because the host replays the instruction itself.
+        self.guard_access(f, MemSize::U32, 0, true, pc)?;
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::LocalSet(T2)); // host address of the low word
+        f.instruction(&Instruction::LocalGet(T6));
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(T0));
+        self.guard_access(f, MemSize::U32, 0, true, pc)?;
+        f.instruction(&Instruction::LocalGet(T2));
+        f.instruction(&Instruction::LocalGet(T5));
+        f.instruction(&Instruction::I32Store(memarg(2)));
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::LocalGet(T7));
+        f.instruction(&Instruction::I32Store(memarg(2)));
+        if writeback && let Address::Register { base, .. } = address {
+            f.instruction(&Instruction::LocalGet(T1));
+            f.instruction(&Instruction::LocalSet(u32::from(base)));
+        }
+        Ok(())
+    }
+
+    /// `MRS`: the whole CPSR word, or the SPSR straight out of the state area.
+    fn emit_read_status(&mut self, f: &mut Function, dst: u8, spsr: bool) {
+        if spsr {
+            // SPSR has no local: only `MRS`/`MSR` touch it, so it stays in the state area and the
+            // module reaches it with one load.
+            f.instruction(&Instruction::I32Const(self.layout.spsr_addr() as i32));
+            f.instruction(&Instruction::I32Load(memarg(2)));
+        } else {
+            // Defensive: a block containing `MRS` clears `flag_read_mask` for all four bits, so
+            // deferral is already off and the tuple is empty.
+            self.materialize(f, F_ALL);
+            self.pending = None;
+            f.instruction(&Instruction::LocalGet(CPSR));
+        }
+        f.instruction(&Instruction::LocalSet(u32::from(dst)));
+    }
+
+    /// `MSR`: a read-modify-write of the whole PSR word with `mask` selecting the fields.
+    fn emit_write_status(
+        &mut self,
+        f: &mut Function,
+        src: Value,
+        mask: u32,
+        spsr: bool,
+    ) -> Result<(), Unsupported> {
+        // Whatever the previous instruction left in the deferred tuple belongs in the CPSR before
+        // this write, which replaces fields wholesale. Clearing `pending` afterwards is what stops
+        // a later exit from merging that older write back over this one.
+        self.materialize(f, F_ALL);
+        self.pending = None;
+        emit_value_into(f, src, T0)?;
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::I32Const(mask as i32));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalSet(T0)); // the bits being written
+        if spsr {
+            f.instruction(&Instruction::I32Const(self.layout.spsr_addr() as i32));
+            f.instruction(&Instruction::I32Load(memarg(2)));
+            f.instruction(&Instruction::I32Const(!mask as i32));
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::LocalGet(T0));
+            f.instruction(&Instruction::I32Or);
+            f.instruction(&Instruction::LocalSet(T1));
+            f.instruction(&Instruction::I32Const(self.layout.spsr_addr() as i32));
+            f.instruction(&Instruction::LocalGet(T1));
+            f.instruction(&Instruction::I32Store(memarg(2)));
+        } else {
+            f.instruction(&Instruction::LocalGet(CPSR));
+            f.instruction(&Instruction::I32Const(!mask as i32));
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::LocalGet(T0));
+            f.instruction(&Instruction::I32Or);
+            f.instruction(&Instruction::LocalSet(CPSR));
+        }
+        Ok(())
+    }
+}
+
+/// The `MemSize` to `EXIT_INFO_SLOT` width code.
+const fn width_code(size: MemSize) -> u32 {
+    match size {
+        MemSize::U8 => 0,
+        MemSize::U16 => 1,
+        MemSize::U32 => 2,
     }
 }
 
@@ -3077,7 +4287,12 @@ struct MemoryRun {
     simd_copy: Option<SimdCopy>,
 }
 
-fn analyse_memory_run(ops: &[IrOp]) -> Option<MemoryRun> {
+/// One merged guard covers a run of accesses with a shared base register, which the emitter can
+/// only express while the run lies inside a single window anchored at guest address 0. `flat_len`
+/// is that window's length; `None` declines to merge and the accesses get per-access guards, which
+/// is always correct and only costs a compare each.
+fn analyse_memory_run(ops: &[IrOp], flat_len: Option<u32>) -> Option<MemoryRun> {
+    let flat_len = flat_len?;
     let mut bases: Vec<(u8, u32, u32)> = Vec::new();
     let mut written = 0u16;
     let mut len = 0usize;
@@ -3156,10 +4371,10 @@ fn analyse_memory_run(ops: &[IrOp]) -> Option<MemoryRun> {
     let simd_copy = analyse_simd_copy(&ops[..len]);
     let mut limits = Vec::with_capacity(bases.len());
     for (base, _, end) in bases {
-        if end > RAM_SIZE {
+        if end > flat_len {
             return None;
         }
-        limits.push((base, RAM_SIZE - end));
+        limits.push((base, flat_len - end));
     }
     Some(MemoryRun {
         len,
@@ -3169,19 +4384,22 @@ fn analyse_memory_run(ops: &[IrOp]) -> Option<MemoryRun> {
     })
 }
 
-fn block_has_simd_copy(block: &BasicBlock) -> bool {
+fn block_has_simd_copy(block: &BasicBlock, layout: &WasmLayout) -> bool {
+    let flat_len = layout.flat_merge_limit();
     (0..block.ops.len()).any(|index| {
-        analyse_memory_run(&block.ops[index..]).is_some_and(|run| run.simd_copy.is_some())
+        analyse_memory_run(&block.ops[index..], flat_len).is_some_and(|run| run.simd_copy.is_some())
     })
 }
 
-fn block_can_defer_simd_extracts(block: &BasicBlock) -> bool {
+fn block_can_defer_simd_extracts(block: &BasicBlock, layout: &WasmLayout) -> bool {
+    let flat_len = layout.flat_merge_limit();
     if block.ops.iter().any(|op| matches!(op, IrOp::Cond { .. })) {
         return false;
     }
     let mut found = None;
     for index in 0..block.ops.len() {
-        if let Some(copy) = analyse_memory_run(&block.ops[index..]).and_then(|run| run.simd_copy)
+        if let Some(copy) =
+            analyse_memory_run(&block.ops[index..], flat_len).and_then(|run| run.simd_copy)
             && found.replace((index, copy)).is_some()
         {
             return false;
@@ -3324,25 +4542,6 @@ fn analyse_post_index_writeback(ops: &[IrOp]) -> Vec<(u8, u32)> {
         }
     }
     bases
-}
-
-fn op_name(op: IrOp) -> &'static str {
-    match op {
-        IrOp::MulLong { .. } => "mul long",
-        IrOp::MulHalf { .. } => "mul half",
-        IrOp::MulWordHalf { .. } => "mul word-half",
-        IrOp::Saturating { .. } => "saturating arithmetic",
-        IrOp::Swap { .. } => "swap",
-        IrOp::LoadDouble { .. } => "load double",
-        IrOp::StoreDouble { .. } => "store double",
-        IrOp::LoadMultiple { .. } => "ldm",
-        IrOp::StoreMultiple { .. } => "stm",
-        IrOp::ReadStatus { .. } => "mrs",
-        IrOp::WriteStatus { .. } => "msr",
-        IrOp::Swi { .. } => "swi",
-        IrOp::Breakpoint { .. } => "bkpt",
-        _ => "operation",
-    }
 }
 
 /// Pushes 1 when the condition holds, mirroring `executor::cond_holds`.
@@ -3944,6 +5143,7 @@ fn shifter_defines_carry(v: Value) -> bool {
 impl Emitter {
     /// The arithmetic and logical forms: operands, result, and the flag write — either merged into
     /// the CPSR here (the eager path) or left in `PA`/`PB`/`PRES` for the next reader.
+    #[allow(clippy::too_many_arguments)]
     fn emit_alu(
         &mut self,
         f: &mut Function,
@@ -4203,7 +5403,7 @@ fn emit_address(
             // `[base, #imm]` pre-indexed needs no arithmetic at all: the offset
             // becomes the memory argument's static offset.
             if let (Value::Imm(v) | Value::ImmC { value: v, .. }, true) = (&offset, add) {
-                let v = u32::try_from(*v).map_err(|_| Unsupported("negative load offset"))?;
+                let v = *v;
                 if pre_index {
                     f.instruction(&Instruction::LocalGet(u32::from(base)));
                     f.instruction(&Instruction::LocalSet(T0));
@@ -4257,5 +5457,103 @@ fn emit_address(
             }
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_of(start_pc: u32, next_pc: u32, ops: Vec<IrOp>) -> BasicBlock {
+        let n = ops.len();
+        BasicBlock {
+            start_pc,
+            next_pc,
+            terminal_pc: next_pc.wrapping_sub(4),
+            instruction_count: n as u32,
+            ops,
+            op_pc: vec![start_pc; n],
+            has_cond: false,
+            entry_flags: EntryFlags::NoAccess,
+            flag_live_at: vec![true; n + 1],
+            flag_live_mask_at: vec![0xFF; n + 1],
+        }
+    }
+
+    /// A `bl leaf` whose callee returns through `bx lr`: the shape the fusion exists for.
+    fn call_leaf_return() -> Vec<BasicBlock> {
+        let call = block_of(
+            0x1000,
+            0x1008,
+            vec![
+                IrOp::Nop,
+                IrOp::Alu {
+                    op: AluOp::Mov,
+                    dst: Some(14),
+                    a: Value::Imm(0x1008),
+                    b: None,
+                    set_flags: false,
+                },
+                IrOp::Jump {
+                    target: Value::Imm(0x2000),
+                },
+            ],
+        );
+        let callee = block_of(
+            0x2000,
+            0x2004,
+            vec![
+                IrOp::Alu {
+                    op: AluOp::Add,
+                    dst: Some(0),
+                    a: Value::Reg(0),
+                    b: Some(Value::Imm(1)),
+                    set_flags: false,
+                },
+                IrOp::JumpExchange {
+                    target: Value::Reg(14),
+                },
+            ],
+        );
+        let returned = block_of(
+            0x1008,
+            0x1010,
+            vec![
+                IrOp::Nop,
+                IrOp::BranchConditional {
+                    cond: 0,
+                    target: Value::Imm(0x1000),
+                },
+            ],
+        );
+        vec![call, callee, returned]
+    }
+
+    #[test]
+    fn a_fused_block_needs_all_three_instruction_tables() {
+        let (blocks, plans) = fuse_call_return_blocks(&call_leaf_return());
+        assert!(
+            plans[0].is_some(),
+            "the leaf call fuses when every table lines up"
+        );
+        assert_eq!(
+            blocks[0].op_pc.len(),
+            blocks[0].ops.len(),
+            "a fused block names every operation"
+        );
+
+        let mut broken = call_leaf_return();
+        broken[1].op_pc.clear();
+        let (blocks, plans) = fuse_call_return_blocks(&broken);
+        assert!(
+            plans[0].is_none(),
+            "a short table is not repaired by guessing: the fusion is skipped instead"
+        );
+        assert_eq!(
+            blocks[0].ops.len(),
+            broken[0].ops.len(),
+            "the call block is left exactly as it arrived"
+        );
+        assert_eq!(blocks[0].op_pc.len(), blocks[0].ops.len());
     }
 }

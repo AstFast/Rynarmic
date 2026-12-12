@@ -62,6 +62,8 @@ fn block(start_pc: u32, ops: Vec<IrOp>, next_pc: u32) -> BasicBlock {
         terminal_pc: start_pc,
         instruction_count: 1,
         ops,
+        // A fixture block is one synthetic instruction, so every operation belongs to it.
+        op_pc: vec![start_pc; n],
         has_cond: false,
         entry_flags: EntryFlags::NoAccess,
         flag_live_at: vec![true; n + 1],

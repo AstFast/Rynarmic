@@ -6,7 +6,7 @@
 
 use rynarmic::backend::wasm::{compile_block, cpsr_addr, r_addr};
 use rynarmic::block::{BasicBlock, EntryFlags};
-use rynarmic::ir::{AluOp, IrOp, Value};
+use rynarmic::ir::{Address, AluOp, IrOp, MemSize, Value};
 use wasmi::{Engine, Linker, Memory, MemoryType, Module, Store};
 
 fn block(start_pc: u32, ops: Vec<IrOp>, next_pc: u32) -> BasicBlock {
@@ -17,6 +17,7 @@ fn block(start_pc: u32, ops: Vec<IrOp>, next_pc: u32) -> BasicBlock {
         terminal_pc: start_pc,
         instruction_count: 1,
         ops,
+        op_pc: vec![start_pc; n],
         has_cond: false,
         entry_flags: EntryFlags::NoAccess,
         flag_live_at: vec![true; n + 1],
@@ -151,11 +152,89 @@ fn block_without_jump_returns_next_pc() {
 
 #[test]
 fn unsupported_shapes_are_reported() {
-    // MulLong has no wasm emission yet, so the block must be declined rather than
-    // silently mistranslated.
-    let b = block(
+    // A block assembled by hand without an instruction-address table cannot be compiled once it
+    // contains a guarded access: a side exit inside it would have to guess which instruction to
+    // report, and a guessed PC sends the host to `step()` at an address the interpreter never
+    // stopped at. `translate` always supplies the table, so this is the refusal for a `BasicBlock`
+    // built outside it — the guard is explicit rather than a silent approximation.
+    let tabled = block(
         0x4000,
-        vec![IrOp::MulLong {
+        vec![IrOp::Load {
+            dst: 0,
+            address: Address::Register {
+                base: 1,
+                offset: Value::Imm(0),
+                add: true,
+            },
+            size: MemSize::U32,
+            signed: false,
+            pre_index: true,
+            writeback: false,
+        }],
+        0x4004,
+    );
+    assert!(
+        compile_block(&tabled).is_ok(),
+        "a tabled register access compiles"
+    );
+
+    let mut untabled = tabled.clone();
+    untabled.op_pc.clear();
+    let err = compile_block(&untabled).expect_err("no table means no exact side exit");
+    assert!(
+        err.0.contains("op_pc"),
+        "the reason names the missing table: {}",
+        err.0
+    );
+
+    // A table is only needed when an exit has to be *located*: an access the layout serves inline
+    // never names an instruction, so the same block compiles without one.
+    let inline = block(
+        0x4000,
+        vec![IrOp::Load {
+            dst: 0,
+            address: Address::Absolute(0x1000),
+            size: MemSize::U32,
+            signed: false,
+            pre_index: true,
+            writeback: false,
+        }],
+        0x4004,
+    );
+    let mut inline_untabled = inline.clone();
+    inline_untabled.op_pc.clear();
+    match compile_block(&inline_untabled) {
+        Ok(_) => {}
+        Err(e) => panic!("an inlined access needs no instruction address: {}", e.0),
+    }
+
+    // An absolute access outside every window is a side exit at that instruction, not a refusal:
+    // the host has to serve the address anyway, and refusing would cost the block its other
+    // instructions.
+    let outside = block(
+        0x4000,
+        vec![IrOp::Load {
+            dst: 0,
+            address: Address::Absolute(0x2_0000),
+            size: MemSize::U32,
+            signed: false,
+            pre_index: true,
+            writeback: false,
+        }],
+        0x4004,
+    );
+    assert!(
+        compile_block(&outside).is_ok(),
+        "an unservable absolute address side-exits instead of refusing the block"
+    );
+
+    // Every instruction shape is emitted now, including the two that used to be declined on
+    // purpose: `SVC`/`BKPT` compile to a marker plus an exit at that instruction, which the driver
+    // turns into an exception.
+    for op in [
+        IrOp::Swi { imm: 0 },
+        IrOp::Breakpoint { imm: 0x123 },
+        IrOp::MulLong {
             lo: 2,
             hi: 3,
             a: 0,
@@ -163,8 +242,9 @@ fn unsupported_shapes_are_reported() {
             signed: false,
             accumulate: false,
             set_flags: false,
-        }],
-        0x4004,
-    );
-    assert!(compile_block(&b).is_err());
+        },
+    ] {
+        let b = block(0x4000, vec![op], 0x4004);
+        assert!(compile_block(&b).is_ok(), "{op:?} is emitted now");
+    }
 }

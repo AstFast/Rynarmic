@@ -9,7 +9,7 @@ pub use crate::common::bits::ShiftType;
 
 pub mod facts;
 mod optimize;
-pub use optimize::{optimize, totals as optimize_totals};
+pub use optimize::{optimize, optimize_with_pcs, totals as optimize_totals};
 
 /// Where a shift amount comes from: an immediate, or a register (`LSL r0, r1, r2` and friends).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -136,6 +136,27 @@ fn propagate_reg(reg: &mut u8, known: &[Known; 16]) {
 ///   multi-register moves all stay), and every register is live at the block exit by default,
 ///   because registers are global state and what is live outside the block is unknown.
 pub fn optimize(ops: &mut Vec<IrOp>, start_pc: u32) {
+    optimize_impl(ops, None, start_pc);
+}
+
+/// As [`optimize`], but keeping a per-operation instruction address lined up with the surviving
+/// operations.
+///
+/// `op_pc[i]` is the guest instruction that produced `ops[i]` (see
+/// [`crate::BasicBlock::op_pc`]). This pass deletes operations, so an unrepaired `op_pc` would
+/// drift and a side exit would report the wrong instruction's address; the deletion loop below
+/// keeps the two vectors item for item. An `op_pc` that does not already match `ops` in length is
+/// left empty rather than repaired, because a caller that got it wrong cannot be second-guessed.
+pub fn optimize_with_pcs(ops: &mut Vec<IrOp>, op_pc: &mut Vec<u32>, start_pc: u32) {
+    if op_pc.len() != ops.len() {
+        op_pc.clear();
+        optimize_impl(ops, None, start_pc);
+        return;
+    }
+    optimize_impl(ops, Some(op_pc), start_pc);
+}
+
+fn optimize_impl(ops: &mut Vec<IrOp>, op_pc: Option<&mut Vec<u32>>, start_pc: u32) {
     let (do_prop, do_dce) = match mode() {
         Mode::Off => return,
         Mode::Prop => (true, false),
@@ -147,7 +168,7 @@ pub fn optimize(ops: &mut Vec<IrOp>, start_pc: u32) {
         // Diagnostic: dump everything before and after a change (block start pc included), to locate
         // the deletion logged inside optimize_inner
         let before: Vec<String> = ops.iter().map(|op| format!("  {op:?}")).collect();
-        optimize_inner(ops, do_prop, do_dce);
+        optimize_inner(ops, op_pc, do_prop, do_dce);
         let after: Vec<String> = ops.iter().map(|op| format!("  {op:?}")).collect();
         if before != after {
             eprintln!(
@@ -157,7 +178,7 @@ pub fn optimize(ops: &mut Vec<IrOp>, start_pc: u32) {
             );
         }
     } else {
-        optimize_inner(ops, do_prop, do_dce);
+        optimize_inner(ops, op_pc, do_prop, do_dce);
     }
     BLOCKS.fetch_add(1, Ordering::Relaxed);
     OPS_BEFORE.fetch_add(before_len, Ordering::Relaxed);
@@ -232,7 +253,7 @@ fn rewrite_operands(op: &mut IrOp, known: &[Known; 16]) {
     }
 }
 
-fn optimize_inner(ops: &mut Vec<IrOp>, do_prop: bool, do_dce: bool) {
+fn optimize_inner(ops: &mut Vec<IrOp>, op_pc: Option<&mut Vec<u32>>, do_prop: bool, do_dce: bool) {
     // The extent of each Cond guard
     let mut guarded = vec![false; ops.len()];
     let mut cursor = 0;
@@ -388,12 +409,22 @@ fn optimize_inner(ops: &mut Vec<IrOp>, do_prop: bool, do_dce: bool) {
 
     if dead.iter().any(|d| *d) {
         let mut rebuilt = Vec::with_capacity(ops.len());
+        // `op_pc` is rebuilt in the same pass, so a surviving operation keeps the address of the
+        // instruction that produced it. A caller with no address table passes `None`.
+        let mut rebuilt_pc: Option<Vec<u32>> =
+            op_pc.as_deref().map(|pcs| Vec::with_capacity(pcs.len()));
         for (index, op) in ops.drain(..).enumerate() {
             if !dead[index] {
                 rebuilt.push(op);
+                if let (Some(src), Some(out)) = (op_pc.as_deref(), rebuilt_pc.as_mut()) {
+                    out.push(src[index]);
+                }
             }
         }
         *ops = rebuilt;
+        if let (Some(target), Some(out)) = (op_pc, rebuilt_pc) {
+            *target = out;
+        }
     }
 }
 
@@ -556,7 +587,7 @@ mod tests {
             },
             IrOp::Nop,
         ];
-        optimize_inner(&mut ops, true, true);
+        optimize_inner(&mut ops, None, true, true);
         assert_eq!(ops.len(), 3, "the guard group has to survive untouched");
         assert!(matches!(ops[0], IrOp::Cond { skip: 1, .. }));
         // After a guarded write, r1's value is unknown: a later read still has to be of r1 itself
@@ -577,7 +608,7 @@ mod tests {
                 set_flags: false,
             },
         ];
-        optimize_inner(&mut after, true, true);
+        optimize_inner(&mut after, None, true, true);
         assert!(matches!(
             after[2],
             IrOp::Alu {
@@ -597,7 +628,7 @@ mod tests {
             b: None,
             set_flags: false,
         }];
-        optimize_inner(&mut ops, true, true);
+        optimize_inner(&mut ops, None, true, true);
         assert_eq!(ops.len(), 1);
     }
 
@@ -620,7 +651,7 @@ mod tests {
                 set_flags: false,
             },
         ];
-        optimize_inner(&mut ops, false, true);
+        optimize_inner(&mut ops, None, false, true);
         assert_eq!(
             ops.len(),
             1,

@@ -69,6 +69,7 @@ mod inner {
                     terminal_pc: b.terminal_pc,
                     instruction_count: b.instruction_count,
                     ops: b.ops[..n].to_vec(),
+                    op_pc: b.op_pc.get(..n).map(<[u32]>::to_vec).unwrap_or_default(),
                     has_cond: false,
                     flag_live_at: vec![true; n + 1],
                     flag_live_mask_at: vec![0xFF; n + 1],

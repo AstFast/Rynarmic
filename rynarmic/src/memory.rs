@@ -201,6 +201,24 @@ impl SimpleMemory {
     }
 }
 
+impl SimpleMemory {
+    /// The whole buffer, for a host that has to hand its guest RAM to another engine (the
+    /// WebAssembly backend's linear memory, for instance). Index `i` is guest `base + i`.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The whole buffer, mutably. See [`Self::as_slice`].
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
+    /// The guest address the buffer starts at.
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+}
+
 impl Memory for SimpleMemory {
     fn fast_window(&self) -> Option<FastWindow> {
         // `data` is never grown or shrunk after construction, so the buffer address is stable;

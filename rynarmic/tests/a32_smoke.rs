@@ -263,10 +263,10 @@ fn a32_register_offset_shift_is_applied() {
     assert_eq!(cpu.state.reg(0), 0xBBBB_0002);
 }
 
-/// `sxth` / `sxtb` / `uxth` / `uxtb` — ARMv6's sign/zero extend, which a shipped pack executes on
-/// its module-init path (`sh003_gachinko`, `so004_gachinko`). The encoding lives in the load/store
-/// group's bits[27:25] but in none of its fields, so reading it as a transfer both refused the pack
-/// under this decoder and silently ignored it under the host's interpreter.
+/// `sxth` / `sxtb` / `uxth` / `uxtb` — ARMv6's sign/zero extend, which a real guest executes on
+/// its module-init path. The encoding lives in the load/store group's bits[27:25] but in none of
+/// its fields, so reading it as a transfer both refused the guest under this decoder and silently
+/// ignored it under the host's interpreter.
 ///
 /// One word per case, each `mov`-ing the input in and checking the extended result.
 #[test]

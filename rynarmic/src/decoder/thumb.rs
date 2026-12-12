@@ -348,7 +348,7 @@ fn hi_reg_group(raw: u32, pc: u32, ops: &mut Vec<IrOp>) -> Result<(), DecodeErro
 
     // `add pc, rs` and `mov pc, rs` are branches, not arithmetic with a register for a destination:
     // the write *is* the jump. Leaving it as a plain write to r15 left the block's control flow
-    // alone, so the driver fell through to the next instruction -- on `w52ca_brain-challenge` that
+    // alone, so the driver fell through to the next instruction -- in a real guest that
     // turned every `add pc, r3` jump-table dispatch into "run the instruction after the table",
     // which skipped a whole initialisation path and faulted 600 000 instructions later at address 0.
     //

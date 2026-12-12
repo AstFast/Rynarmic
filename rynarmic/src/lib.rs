@@ -20,8 +20,10 @@ pub mod state;
 pub mod trace;
 
 pub use block::BasicBlock;
+#[cfg(feature = "wasm-backend")]
+pub use cpu::WasmExecution;
 pub use cpu::{Cpu, ExceptionKind, StepOutcome};
 pub use decoder::DecodeError;
 pub use ir::{AluOp, IrOp, MemSize, ShiftType, Shifter, Value};
-pub use memory::Memory;
+pub use memory::{Memory, SimpleMemory};
 pub use state::{ArmState, Cpsr, Mode};

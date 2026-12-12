@@ -5284,6 +5284,7 @@ mod tests {
             terminal_pc: start_pc + (instruction_count - 1) * 4,
             instruction_count,
             ops,
+            op_pc: Vec::new(),
             has_cond: false,
             entry_flags: EntryFlags::NoAccess,
             flag_live_at: Vec::new(),

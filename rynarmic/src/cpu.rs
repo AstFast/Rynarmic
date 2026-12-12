@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "wasm-backend")]
+use crate::backend::wasm::{WasmBackend, WasmLayout, WasmRuntime, WasmStop};
 use crate::backend::{self, CodeArena, ExchangeSlot, JitBlock, JitFn, X64Options};
 use crate::block::{self, BasicBlock, Translation};
 use crate::common::bits::cond_holds;
@@ -70,6 +72,19 @@ pub enum StepOutcome {
     /// The instruction was skipped by its condition code, or was only the first half of a 32-bit
     /// Thumb instruction.
     Skipped,
+}
+
+/// The outcome of [`Cpu::run_wasm`].
+#[cfg(feature = "wasm-backend")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WasmExecution {
+    /// Guest instructions executed, as the module charged for them.
+    pub executed: u64,
+    /// Why the call returned.
+    pub stop: WasmStop,
+    /// The exception the interpreter raised, if any; a side exit also shows up here as an
+    /// [`ExceptionKind::AccessFault`] so that a host written against the older API still sees it.
+    pub exception: Option<ExceptionKind>,
 }
 
 /// How many slots the single-step path's decode cache holds.
@@ -197,6 +212,13 @@ pub struct Cpu<M: Memory> {
     /// inside the slot. Direct mapping rather than a hash table, because a typical block is only 2 to
     /// 10 instructions and hashing would eat the gain.
     blocks: Vec<Option<BlockSlot>>,
+    /// The WebAssembly backend, when a host has installed one (see [`Cpu::set_wasm_runtime`]).
+    ///
+    /// `None` — the state on every platform, including `wasm32`, unless a host opts in — means the
+    /// WebAssembly path does not exist as far as this `Cpu` is concerned and everything runs on the
+    /// interpreter exactly as before.
+    #[cfg(feature = "wasm-backend")]
+    wasm: Option<WasmBackend>,
 }
 
 /// One link site waiting to be backpatched.
@@ -953,6 +975,8 @@ impl<M: Memory> Cpu<M> {
             // The cache slots are allocated only once `run_cached` is used, so a purely
             // single-stepping host does not waste the memory
             blocks: Vec::new(),
+            #[cfg(feature = "wasm-backend")]
+            wasm: None,
         }
     }
 
@@ -1240,6 +1264,265 @@ impl<M: Memory> Cpu<M> {
     }
 
     /// The currently selected x64 lowering policies.
+    /// Installs a WebAssembly backend, or removes the one that was there.
+    ///
+    /// **This is the only way the WebAssembly path becomes reachable.** Without it — on every
+    /// platform, `wasm32` included — `Cpu` interprets, exactly as it did before the backend existed.
+    /// The host supplies the engine by implementing
+    /// [`WasmRuntime`](crate::backend::wasm::WasmRuntime); this crate never names one, so it keeps
+    /// building for the host and for `wasm32-unknown-unknown` alike.
+    ///
+    /// `layout` is the memory contract the host will honour: where guest RAM lives in the module's
+    /// linear memory, how big it is, which windows are inlinable and where `ArmState` sits. See
+    /// [`WasmLayout`](crate::backend::wasm::WasmLayout).
+    #[cfg(feature = "wasm-backend")]
+    pub fn set_wasm_runtime(&mut self, runtime: Option<Box<dyn WasmRuntime>>, layout: WasmLayout) {
+        self.wasm = runtime.map(|runtime| WasmBackend::new(runtime, layout));
+    }
+
+    /// Installs a pre-configured backend, or removes one. For tests and hosts that want to set the
+    /// cache limits or the compile options.
+    #[cfg(feature = "wasm-backend")]
+    pub fn set_wasm_backend(&mut self, backend: Option<WasmBackend>) {
+        self.wasm = backend;
+    }
+
+    /// The installed backend, if any.
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_backend(&self) -> Option<&WasmBackend> {
+        self.wasm.as_ref()
+    }
+
+    /// The installed backend, if any, mutably.
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_backend_mut(&mut self) -> Option<&mut WasmBackend> {
+        self.wasm.as_mut()
+    }
+
+    /// Runs `sync` on the linear memory of the region at the guest's current PC, compiling it if
+    /// needed, so a host can write its guest pages into the module before a call.
+    ///
+    /// Returns `false` when the entry cannot be compiled (nothing was touched).
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_sync_memory(&mut self, sync: impl FnOnce(&mut [u8])) -> bool {
+        let Some(mut backend) = self.wasm.take() else {
+            return false;
+        };
+        let pc = self.state.pc();
+        let thumb = self.state.thumb();
+        // Seeding needs the region to exist, so this may have to compile it — and that is work the
+        // quota exists to bound. A host that refreshes the quota per slice therefore builds at most
+        // that many new regions per slice, here or inside `run_wasm`.
+        let may_compile = !backend.needs_compilation(pc, thumb) || self.take_compile_budget();
+        let touched = backend
+            .with_memory(pc, thumb, &mut self.memory, may_compile, sync)
+            .is_some();
+        self.wasm = Some(backend);
+        touched
+    }
+
+    /// Runs `flush` on the linear memory of the region the last [`Cpu::run_wasm`] call entered, so a
+    /// host can read guest writes back into its own pages.
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_flush_memory(&mut self, flush: impl FnOnce(&mut [u8])) -> bool {
+        let Some(backend) = self.wasm.as_mut() else {
+            return false;
+        };
+        match backend.last_region_memory_mut() {
+            Some(memory) => {
+                flush(memory);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs up to `max_instructions` on the WebAssembly backend, interpreting what it refuses.
+    ///
+    /// The loop is: try a compiled region at the current PC; if there is none (or it cannot dispatch
+    /// this PC) interpret one basic block and try again. A block the emitter refused is therefore
+    /// **never** compiled — it is interpreted, one block at a time. Refusal is reserved for a block
+    /// with no instruction-address table to report a side exit against; every instruction shape,
+    /// `SVC`/`BKPT` included, compiles.
+    ///
+    /// The budget is charged per whole block, so `executed` may exceed `max_instructions` by at most
+    /// one block — the same policy as [`Cpu::run_cached`].
+    ///
+    /// # One region per call
+    ///
+    /// A call runs inside **at most one** region. When the guest reaches an address that has no
+    /// region yet, the call ends there — `executed` still counts everything that ran — instead of
+    /// building the next one. That is not a limitation of the driver but of the memory model: a
+    /// region is a module instance with its own linear memory, and this crate never copies guest
+    /// RAM, so the next image has to be seeded by the host. The shape of a host loop is therefore
+    ///
+    /// ```text
+    /// seed (wasm_sync_memory) -> run_wasm -> flush (wasm_flush_memory) -> repeat
+    /// ```
+    ///
+    /// and it repeats until `executed` stops advancing or the guest stops. Seeding the same region
+    /// twice is cheap: a cached region costs no compile quota.
+    ///
+    /// # What the host should look at, and what it must do
+    ///
+    /// * [`WasmStop::SideExit`](crate::backend::wasm::WasmStop::SideExit) — an access outside every
+    ///   declared window. The record carries the address, width and direction; `PC` points at the
+    ///   **instruction that made the access**, and the register file and `CPSR` are exactly as they
+    ///   stood **before that instruction ran**. Two ways to serve it:
+    ///   - it is a device or a watchpoint: perform the access yourself, then continue from `PC`;
+    ///   - it is not: interpret that one instruction with [`Cpu::step`], which reproduces the
+    ///     interpreter's state byte for byte — *including* its partial effects. This is the only
+    ///     way to get there exactly, and it is why the backend does not try to synthesise that
+    ///     state itself: the interpreter applies a faulting instruction's register write and base
+    ///     writeback **with the value the host's callback returned** (zero for an unmapped page),
+    ///     which no compiled code can know without performing the access.
+    /// * [`WasmStop::Exception`](crate::backend::wasm::WasmStop::Exception) — the interpreter raised
+    ///   while serving a block the backend refused to compile; the reason is in `exception`.
+    /// * [`WasmStop::CompileBudget`](crate::backend::wasm::WasmStop::CompileBudget) — the quota from
+    ///   [`Cpu::set_compile_budget`] ran out while an entry still had no region. The guest did
+    ///   advance (that entry was interpreted), so this is not a stall: call again with a refreshed
+    ///   quota to let the pending regions compile. Never reported under the default unlimited
+    ///   quota. Seeding with [`Cpu::wasm_sync_memory`] spends the same quota, because a region has
+    ///   to exist before it can be seeded; a host that refreshes the quota per slice therefore
+    ///   builds at most that many regions per slice, here or inside `run_wasm`.
+    #[cfg(feature = "wasm-backend")]
+    pub fn run_wasm(&mut self, max_instructions: u64) -> WasmExecution {
+        let Some(mut backend) = self.wasm.take() else {
+            return WasmExecution {
+                executed: 0,
+                stop: WasmStop::NotInstalled,
+                exception: None,
+            };
+        };
+        let outcome = self.drive_wasm(&mut backend, max_instructions);
+        self.wasm = Some(backend);
+        outcome
+    }
+
+    /// The body of [`Cpu::run_wasm`], with the backend borrowed out of `self`.
+    #[cfg(feature = "wasm-backend")]
+    fn drive_wasm(&mut self, backend: &mut WasmBackend, max_instructions: u64) -> WasmExecution {
+        if self.blocks.is_empty() {
+            self.blocks = (0..BLOCK_CACHE_SIZE).map(|_| None).collect();
+        }
+        let mut executed = 0u64;
+        // Whether this call deferred a region build because the quota was used up. Reported as a
+        // distinct stop reason so a host can tell "the guest ran out of work" from "the guest ran
+        // out of *compile budget* and there is still code to compile".
+        let mut deferred = false;
+        self.state.materialize_lazy_flags();
+        while executed < max_instructions {
+            let pc = self.state.pc();
+            let thumb = self.state.thumb();
+            // Compilation is metered the way the x64 backend meters it: a region that would have to
+            // be built now costs one unit, and an exhausted quota defers it to a later call while
+            // the interpreter keeps the guest moving. A cached region costs nothing, so a hot loop
+            // never notices the quota. `None` means no limit, which is the default.
+            let may_compile = !backend.needs_compilation(pc, thumb) || self.take_compile_budget();
+            deferred |= !may_compile;
+            match backend.run(
+                &mut self.state,
+                &mut self.memory,
+                max_instructions - executed,
+                may_compile,
+            ) {
+                Some(run) if run.executed > 0 => {
+                    executed += run.executed;
+                    match run.stop {
+                        WasmStop::Budget => {
+                            // The region ran out of its own budget. Stay in it — its linear memory
+                            // still holds the image the host seeded — unless the guest moved to an
+                            // address that has no region yet. A new region is a new module with its
+                            // own linear memory, and filling that is the host's job (this crate
+                            // never copies guest RAM), so hand control back instead of running on
+                            // a stale image.
+                            let next_pc = self.state.pc();
+                            let next_thumb = self.state.thumb();
+                            if backend.needs_compilation(next_pc, next_thumb) {
+                                break;
+                            }
+                            continue;
+                        }
+                        WasmStop::SideExit(exit) => {
+                            // The record carries the direction and the address; the guest state is
+                            // already what the interpreter would leave.
+                            let kind = if exit.write {
+                                AccessKind::Write
+                            } else {
+                                AccessKind::Read
+                            };
+                            return WasmExecution {
+                                executed,
+                                stop: WasmStop::SideExit(exit),
+                                exception: Some(ExceptionKind::AccessFault {
+                                    addr: exit.addr,
+                                    kind,
+                                }),
+                            };
+                        }
+                        WasmStop::Raised(kind) => {
+                            // `SVC`/`BKPT` from compiled code: the module left PC at the raising
+                            // instruction and the driver already read the marker back out of the
+                            // state area, so all that is left is to hand the exception over.
+                            return WasmExecution {
+                                executed,
+                                stop: WasmStop::Raised(kind),
+                                exception: Some(kind),
+                            };
+                        }
+                        other => {
+                            return WasmExecution {
+                                executed,
+                                stop: other,
+                                exception: None,
+                            };
+                        }
+                    }
+                }
+                // A region that made no progress has nothing to say about this PC.
+                _ => {}
+            }
+            // Fill the block cache, then interpret exactly one block. `run_interpreted` needs the
+            // cache slot, and it is also the path that a refused block takes from now on.
+            if let Err(kind) = self.lookup_or_translate(pc, thumb) {
+                return WasmExecution {
+                    executed,
+                    stop: WasmStop::Exception,
+                    exception: Some(kind),
+                };
+            }
+            self.state.set_pc(pc);
+            let before = executed;
+            if let Err(kind) = self.run_interpreted(pc, thumb, &mut executed) {
+                return WasmExecution {
+                    executed,
+                    stop: WasmStop::Exception,
+                    exception: Some(kind),
+                };
+            }
+            if executed == before {
+                // Nothing moved and nothing raised: stop rather than spin. The caller can look at
+                // `pc` and decide.
+                break;
+            }
+            // The interpreter may have landed on an address with no region. Running that one would
+            // use a linear memory the host has not seeded yet, so stop here and let it seed — the
+            // same hand-over the compiled path makes when a region hands over to another.
+            if backend.needs_compilation(self.state.pc(), self.state.thumb()) {
+                break;
+            }
+        }
+        WasmExecution {
+            executed,
+            stop: if deferred {
+                WasmStop::CompileBudget
+            } else {
+                WasmStop::Budget
+            },
+            exception: None,
+        }
+    }
+
     pub fn x64_options(&self) -> X64Options {
         self.x64_options
     }
@@ -1256,6 +1539,11 @@ impl<M: Memory> Cpu<M> {
     /// refreshing it per turn does not disturb the hot path. When the quota is exhausted, new blocks
     /// are still decoded and simply run on the interpreter, with compilation catching up next turn
     /// when the budget returns.
+    ///
+    /// Both backends obey it. For the wasm backend it meters the regions [`Cpu::run_wasm`] has to
+    /// build as the guest moves from entry to entry (`WasmStop::CompileBudget` reports that some
+    /// were left pending); a region already compiled costs nothing, and seeding memory through
+    /// [`Cpu::wasm_sync_memory`] deliberately does not spend it.
     pub fn set_compile_budget(&mut self, budget: Option<u32>) {
         self.compile_budget = budget;
     }
@@ -1317,6 +1605,12 @@ impl<M: Memory> Cpu<M> {
         // block is gone, so rewinding the cursor is safe here. **The order may not be reversed**:
         // clear the blocks first, reset after.
         self.code_arena.reset();
+        // Compiled wasm regions have the old block set, window pointers and state offsets baked in;
+        // they go the same way. The emitted-module cache inside survives, keyed by content.
+        #[cfg(feature = "wasm-backend")]
+        if let Some(wasm) = self.wasm.as_mut() {
+            wasm.invalidate();
+        }
     }
 
     /// How many basic blocks are cached (for tests and observation).

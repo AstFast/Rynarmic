@@ -53,6 +53,22 @@ pub struct BasicBlock {
     pub instruction_count: u32,
     /// The expanded IR sequence.
     pub ops: Vec<IrOp>,
+    /// The guest instruction each operation belongs to: `op_pc[i]` is the address of the
+    /// instruction that produced `ops[i]`.
+    ///
+    /// Same length as [`Self::ops`], and it survives block-level optimization, so a backend can
+    /// answer "which instruction is this position standing at" during compilation.
+    ///
+    /// Why it exists: a side exit (a memory access outside every declared window) has to hand the
+    /// host the state the **interpreter** would leave, and that includes PC pointing at the
+    /// faulting instruction, not at the block start. A block keeps no per-instruction PC at run
+    /// time, so the address has to be baked into the exit path at translation time. The same
+    /// mapping lets a compiled region split itself at instruction boundaries.
+    ///
+    /// Empty means "unknown": blocks synthesized by a backend (fused call-return traces, test
+    /// fixtures) leave it empty, and a consumer must then either avoid instruction-exact side exits
+    /// or refuse the shape.
+    pub op_pc: Vec<u32>,
     /// Whether the block contains condition guards ([`IrOp::Cond`]).
     ///
     /// Kept as a flag so the executor can run two separate loops: the common guard-free block takes
@@ -115,6 +131,8 @@ pub fn translate<M: Memory>(
     is_thumb: bool,
 ) -> Result<Translation, DecodeError> {
     let mut ops: Vec<IrOp> = Vec::with_capacity(16);
+    // The instruction each operation came from, filled in step with `ops` (see `BasicBlock::op_pc`).
+    let mut op_pc: Vec<u32> = Vec::with_capacity(16);
     let mut pc = start_pc;
     let mut count: u32 = 0;
     // The address of the last instruction **taken into this block**; on an exception PC stops here
@@ -130,6 +148,7 @@ pub fn translate<M: Memory>(
 
     while count < cap {
         let instruction_pc = pc;
+        let ops_before = ops.len();
         let result = if is_thumb {
             translate_thumb_instruction(memory, instruction_pc, &mut ops)
         } else {
@@ -149,6 +168,12 @@ pub fn translate<M: Memory>(
                 break;
             }
         };
+
+        // Every operation this instruction produced belongs to it. A failed decode has already
+        // rolled its operations back, so this covers exactly what survives.
+        for _ in ops_before..ops.len() {
+            op_pc.push(instruction_pc);
+        }
 
         if matches!(action, Action::SingleStep) {
             // This instruction demands single-stepping (a conditional data instruction, a PC-based
@@ -177,8 +202,11 @@ pub fn translate<M: Memory>(
     // Block-level optimization: copy/constant propagation plus dead-register-write elimination,
     // then dead-flag elimination. The order matters: value propagation can turn a flag write into a
     // dead one, so running it first gives flag elimination its full opportunity.
-    crate::ir::optimize(&mut ops, start_pc);
-    let (flag_live_at, flag_live_mask_at) = eliminate_dead_flags(&mut ops);
+    //
+    // Both passes can drop operations, so both keep `op_pc` lined up item for item: the
+    // per-operation instruction address is what lets a backend report an exact PC at a side exit.
+    crate::ir::optimize_with_pcs(&mut ops, &mut op_pc, start_pc);
+    let (flag_live_at, flag_live_mask_at) = eliminate_dead_flags(&mut ops, &mut op_pc);
 
     let entry_flags = classify_entry_flags(&ops);
     Ok(Translation::Block(BasicBlock {
@@ -190,6 +218,7 @@ pub fn translate<M: Memory>(
         flag_live_at,
         flag_live_mask_at,
         ops,
+        op_pc,
         entry_flags,
     }))
 }
@@ -477,8 +506,12 @@ pub(crate) fn flag_write_mask(op: &IrOp) -> u8 {
         | IrOp::MulLong {
             set_flags: true, ..
         }
+        // `SMLALxy` has no S bit and the interpreter's long branch never touches the CPSR, so a
+        // `long` halfword multiply writes no flags however the field was set.
         | IrOp::MulHalf {
-            set_flags: true, ..
+            set_flags: true,
+            long: false,
+            ..
         }
         | IrOp::MulWordHalf {
             set_flags: true, ..
@@ -653,7 +686,7 @@ pub(crate) fn flag_live_mask_with(ops: &[IrOp], exit: u8) -> Vec<u8> {
 /// overwritten** is dead. Note that the flags at a block exit may be live for a successor, so the
 /// initial liveness takes all four bits (conservative, but it keeps the result correct across
 /// blocks; a backend with CFG knowledge refines the tail with [`flag_live_mask_with`]).
-fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> (Vec<bool>, Vec<u8>) {
+fn eliminate_dead_flags(ops: &mut Vec<IrOp>, op_pc: &mut Vec<u32>) -> (Vec<bool>, Vec<u8>) {
     let live_mask = flag_live_mask_with(ops, F_N | F_Z | F_C | F_V);
     let live_at: Vec<bool> = live_mask.iter().map(|mask| *mask != 0).collect();
     // A write whose bits nobody needs at the next position is dead: `write & live[index + 1] == 0`.
@@ -709,15 +742,20 @@ fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> (Vec<bool>, Vec<u8>) {
     let mut rebuilt = Vec::with_capacity(ops.len());
     let mut rebuilt_live = Vec::with_capacity(ops.len() + 1);
     let mut rebuilt_mask = Vec::with_capacity(ops.len() + 1);
+    let mut rebuilt_pc = Vec::with_capacity(ops.len());
     for (index, op) in ops.drain(..).enumerate() {
         if !dead[index] {
             rebuilt.push(op);
             // The liveness table must line up with the final ops **item for item**: a dropped
             // operation may not keep its slot, or the backend reads the liveness of the wrong
             // position when deciding whether the flags are dead. A differential test caught this
-            // once.
+            // once. `op_pc` owes the same, and it is pushed *here* as well as below: a `continue`
+            // that skips it leaves the table short by one for every operation kept as it was, which
+            // either refuses the block or, worse, attributes a side exit to a neighbouring
+            // instruction.
             rebuilt_live.push(live_at[index]);
             rebuilt_mask.push(live_mask[index]);
+            rebuilt_pc.push(op_pc[index]);
             continue;
         }
         // A guarded operation cannot be deleted (`Cond`'s skip is a fixed number computed at
@@ -815,10 +853,14 @@ fn eliminate_dead_flags(ops: &mut Vec<IrOp>) -> (Vec<bool>, Vec<u8>) {
         if rebuilt.len() > before {
             rebuilt_live.push(live_at[index]);
             rebuilt_mask.push(live_mask[index]);
+            // The instruction address follows the operation through the rebuild, so `op_pc` stays
+            // aligned item for item with `ops` (the same invariant the liveness table needs).
+            rebuilt_pc.push(op_pc[index]);
         }
     }
     rebuilt_live.push(tail);
     rebuilt_mask.push(tail_mask);
     *ops = rebuilt;
+    *op_pc = rebuilt_pc;
     (rebuilt_live, rebuilt_mask)
 }
