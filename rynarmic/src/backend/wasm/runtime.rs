@@ -62,6 +62,23 @@ impl core::fmt::Display for WasmRuntimeError {
 
 impl std::error::Error for WasmRuntimeError {}
 
+/// A compilation the host is running in the background.
+///
+/// Obtained from [`WasmRuntime::begin_instantiate`]; kept opaque by the backend, which only hands
+/// it back to the runtime that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CompileTicket(pub u64);
+
+/// What [`WasmRuntime::poll_instantiate`] found for a ticket.
+pub enum Compiled {
+    /// Still compiling; the caller keeps interpreting this entry.
+    Pending,
+    /// The instance is ready and takes over on the next call.
+    Ready(Box<dyn WasmInstance>),
+    /// The engine rejected the module; the entry is refused rather than retried forever.
+    Failed(WasmRuntimeError),
+}
+
 /// One instantiated module plus offset access to the linear memory it runs on.
 ///
 /// The CPU-side runner holds one of these per compiled region and moves state through the
@@ -125,6 +142,33 @@ pub trait WasmRuntime {
         module: &[u8],
         layout: &WasmLayout,
     ) -> Result<Box<dyn WasmInstance>, WasmRuntimeError>;
+
+    /// Starts compiling `module` without blocking, when the engine can.
+    ///
+    /// Returning `Some(ticket)` promises that [`Self::instantiate`] will **not** be called for this
+    /// module, and that [`Self::poll_instantiate`] will eventually answer `Ready` or `Failed`.
+    /// Meanwhile the driver interprets the entry, so a browser's background compile never stalls
+    /// the thread that produces frames and audio. The default `None` means "compile synchronously".
+    fn begin_instantiate(&mut self, module: &[u8], layout: &WasmLayout) -> Option<CompileTicket> {
+        let _ = (module, layout);
+        None
+    }
+
+    /// Polls a ticket from [`Self::begin_instantiate`].
+    ///
+    /// A ticket the runtime no longer knows (for example after [`Self::cancel_instantiate`]) must
+    /// answer `Pending`, never `Ready` for some other module.
+    fn poll_instantiate(&mut self, ticket: CompileTicket) -> Compiled {
+        let _ = ticket;
+        Compiled::Pending
+    }
+
+    /// Abandons a ticket: the result, if it still arrives, is dropped. Called when the backend
+    /// invalidates its regions, so the host can release the pending module instead of keeping it
+    /// for a layout nobody will use.
+    fn cancel_instantiate(&mut self, ticket: CompileTicket) {
+        let _ = ticket;
+    }
 
     /// Whether every instance this runtime makes shares one live linear memory with the guest.
     ///

@@ -19,7 +19,8 @@ mod corpus;
 use corpus::{Case, SPIN_THUMB};
 use rynarmic::backend::wasm::layout::{MemoryWords, SideExit};
 use rynarmic::backend::wasm::{
-    WasmBackend, WasmInstance, WasmLayout, WasmRuntime, WasmRuntimeError, WasmStop,
+    CompileTicket, Compiled, WasmBackend, WasmInstance, WasmLayout, WasmRuntime, WasmRuntimeError,
+    WasmStop,
 };
 use rynarmic::{Cpu, ExceptionKind, Memory};
 use wasmi::{Engine, Instance, Linker, Memory as WasmiMemory, MemoryType, Module, Store};
@@ -540,6 +541,72 @@ fn shared_cpu(case: &Case, layout: WasmLayout) -> Cpu<SharedGuest> {
     cpu.set_jit_enabled(false);
     corpus::install(case, &mut cpu.memory, &mut cpu.state);
     cpu.set_wasm_runtime(Some(Box::new(runtime)), layout);
+    cpu
+}
+
+/// A shared host whose compiles finish a poll or two later, the way a browser's promise does.
+struct DeferredRuntime {
+    inner: SharedRuntime,
+    queue: Vec<(CompileTicket, Vec<u8>, WasmLayout, usize)>,
+    next: u64,
+}
+
+impl WasmRuntime for DeferredRuntime {
+    fn instantiate(
+        &mut self,
+        module: &[u8],
+        layout: &WasmLayout,
+    ) -> Result<Box<dyn WasmInstance>, WasmRuntimeError> {
+        self.inner.instantiate(module, layout)
+    }
+
+    fn shared_memory(&self) -> bool {
+        true
+    }
+
+    fn begin_instantiate(&mut self, module: &[u8], layout: &WasmLayout) -> Option<CompileTicket> {
+        let ticket = CompileTicket(self.next);
+        self.next += 1;
+        // Far more polls than one `run_wasm` call can make, so the "pending" behaviour is
+        // observable rather than racing the driver's inner loop.
+        self.queue.push((ticket, module.to_vec(), *layout, 64));
+        Some(ticket)
+    }
+
+    fn poll_instantiate(&mut self, ticket: CompileTicket) -> Compiled {
+        let Some(at) = self.queue.iter().position(|entry| entry.0 == ticket) else {
+            return Compiled::Pending;
+        };
+        if self.queue[at].3 > 0 {
+            self.queue[at].3 -= 1;
+            return Compiled::Pending;
+        }
+        let (_, module, layout, _) = self.queue.remove(at);
+        match self.inner.instantiate(&module, &layout) {
+            Ok(instance) => Compiled::Ready(instance),
+            Err(error) => Compiled::Failed(error),
+        }
+    }
+
+    fn cancel_instantiate(&mut self, ticket: CompileTicket) {
+        self.queue.retain(|entry| entry.0 != ticket);
+    }
+}
+
+fn deferred_cpu(case: &Case, layout: WasmLayout) -> Cpu<SharedGuest> {
+    let inner = SharedRuntime::new(&layout);
+    let guest = SharedGuest::new(Rc::clone(&inner.store), inner.memory, &layout);
+    let mut cpu = Cpu::new(guest);
+    cpu.set_jit_enabled(false);
+    corpus::install(case, &mut cpu.memory, &mut cpu.state);
+    cpu.set_wasm_runtime(
+        Some(Box::new(DeferredRuntime {
+            inner,
+            queue: Vec::new(),
+            next: 0,
+        })),
+        layout,
+    );
     cpu
 }
 
@@ -2504,6 +2571,59 @@ fn a_shared_host_runs_without_seeding_anything() {
         "the load saw the store through the shared memory"
     );
     assert_eq!(cpu.memory.peek(0x100), 0x42);
+}
+
+#[test]
+fn a_background_compile_is_interpreted_until_its_region_lands() {
+    let case = corpus::Case::new("deferred", corpus::Code::Arm(STORE_THEN_LOAD))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut cpu = deferred_cpu(&case, shared_layout());
+
+    // First call: the module is handed to the host and the entry is interpreted meanwhile.
+    let first = cpu.run_wasm(8);
+    assert_eq!(first.stop, WasmStop::Budget);
+    assert!(first.executed > 0, "the interpreter kept the guest moving");
+    assert_eq!(cpu.memory.peek(0x100), 0x42);
+    {
+        let backend = cpu.wasm_backend().unwrap();
+        assert!(
+            backend.counters().regions_queued >= 1,
+            "the entry was handed to the host"
+        );
+        assert_eq!(backend.counters().regions_compiled, 0);
+        assert_eq!(backend.counters().regions_async_ready, 0);
+        assert!(
+            backend.region_blocks(0x1000, false).is_none(),
+            "nothing is cached while the ticket is pending"
+        );
+    }
+
+    // The host answers after a fixed number of polls; a handful of calls is plenty.
+    let mut calls = 0;
+    while cpu
+        .wasm_backend()
+        .unwrap()
+        .counters()
+        .regions_async_ready
+        == 0
+    {
+        calls += 1;
+        assert!(calls < 100, "the background compile never landed");
+        let _ = cpu.run_wasm(8);
+    }
+    {
+        let backend = cpu.wasm_backend().unwrap();
+        assert!(
+            backend.counters().regions_queued >= 1,
+            "a pending entry is not queued again *for itself*, but new entries may arrive"
+        );
+        assert!(backend.region_blocks(0x1000, false).is_some());
+    }
+
+    // From here the compiled region runs and sees the same guest bytes.
+    let later = cpu.run_wasm(8);
+    assert_eq!(later.stop, WasmStop::Budget);
+    assert_eq!(cpu.state.r[2], 0x42);
 }
 
 #[test]

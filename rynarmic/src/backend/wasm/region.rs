@@ -65,7 +65,7 @@ use crate::memory::Memory;
 use crate::state::ArmState;
 
 use super::layout::{MemoryWords, SideExit, WasmLayout};
-use super::runtime::{WasmInstance, WasmRuntime, WasmRuntimeError};
+use super::runtime::{CompileTicket, Compiled, WasmInstance, WasmRuntime, WasmRuntimeError};
 use super::{BatchOptions, compile_batch_inline_with_layout};
 
 /// How many blocks one region may hold.
@@ -164,6 +164,10 @@ pub struct WasmCounters {
     pub module_hits: usize,
     /// Compilations that emitted a fresh module.
     pub module_misses: usize,
+    /// Regions handed to the host for background compilation.
+    pub regions_queued: usize,
+    /// Background compilations that completed and were installed.
+    pub regions_async_ready: usize,
 }
 
 /// The index into [`WasmCounters::blocks_rejected`] for each refusal reason.
@@ -195,6 +199,14 @@ struct Region {
     /// The block starts the region dispatches to, in slot order.
     blocks: Vec<u32>,
     /// Which parts of the guest state this region actually moves through the state area.
+    sync: StateSync,
+}
+
+/// A module the host is compiling in the background, with what the region will need when it lands.
+struct PendingCompile {
+    ticket: CompileTicket,
+    /// The block starts, kept from the plan so installation does not have to plan again.
+    blocks: Vec<u32>,
     sync: StateSync,
 }
 
@@ -248,6 +260,9 @@ pub struct WasmBackend {
     /// per step, and the rejection counters would climb without anything new being learned.
     /// [`Self::invalidate`] clears it, because the guest's own code may have changed.
     refused: HashSet<(u32, bool)>,
+    /// Modules the host is compiling in the background, by entry. While a ticket is here the entry
+    /// is interpreted; a later call polls the ticket and installs the region.
+    pending: HashMap<(u32, bool), PendingCompile>,
     counters: WasmCounters,
     /// The region the most recent call entered, so a host can flush guest RAM back out.
     last: Option<(u32, bool)>,
@@ -309,6 +324,7 @@ impl WasmBackend {
             modules: HashMap::new(),
             modules_order: VecDeque::new(),
             refused: HashSet::new(),
+            pending: HashMap::new(),
             counters: WasmCounters::default(),
             last: None,
             options: BatchOptions::default(),
@@ -445,6 +461,9 @@ impl WasmBackend {
     }
 
     fn drop_regions(&mut self) {
+        for (_, pending) in self.pending.drain() {
+            self.runtime.cancel_instantiate(pending.ticket);
+        }
         self.regions.clear();
         self.order.clear();
         self.refused.clear();
@@ -462,6 +481,10 @@ impl WasmBackend {
         if self.refused.contains(&key) {
             return None;
         }
+        if self.pending.contains_key(&key) {
+            // Already compiling in the background; the caller interprets until it lands.
+            return None;
+        }
         let Some((blocks, module)) = self.emit_region(pc, thumb, memory) else {
             // Bounded like a cache, not grown forever: a guest that walks a long run of addresses
             // the emitter refuses should not leak. Clearing on the limit is safe — the next attempt
@@ -473,6 +496,24 @@ impl WasmBackend {
             return None;
         };
         let layout = self.layout;
+        let block_pcs: Vec<u32> = blocks.iter().map(|block| block.start_pc).collect();
+        let sync = sync_for(&blocks);
+        // A host that compiles in the background takes the module now and answers through
+        // `poll_instantiate`; this call — and every call until it lands — interprets the entry.
+        if self.pending.len() < self.max_regions {
+            if let Some(ticket) = self.runtime.begin_instantiate(&module, &layout) {
+                self.pending.insert(
+                    key,
+                    PendingCompile {
+                        ticket,
+                        blocks: block_pcs,
+                        sync,
+                    },
+                );
+                self.counters.regions_queued += 1;
+                return None;
+            }
+        }
         let instance = match self.runtime.instantiate(&module, &layout) {
             Ok(instance) => instance,
             Err(_) => {
@@ -480,6 +521,19 @@ impl WasmBackend {
                 return None;
             }
         };
+        self.install_region(key, pc, instance, block_pcs, sync);
+        Some(())
+    }
+
+    /// Installs a finished region, evicting the oldest when the cache is full.
+    fn install_region(
+        &mut self,
+        key: (u32, bool),
+        entry_pc: u32,
+        instance: Box<dyn WasmInstance>,
+        blocks: Vec<u32>,
+        sync: StateSync,
+    ) {
         // Evict before inserting, so the cache never exceeds its limit even for one call.
         while self.regions.len() >= self.max_regions {
             match self.order.pop_front() {
@@ -497,12 +551,48 @@ impl WasmBackend {
             key,
             Region {
                 instance,
-                entry_pc: pc,
-                blocks: blocks.iter().map(|b| b.start_pc).collect(),
-                sync: sync_for(&blocks),
+                entry_pc,
+                blocks,
+                sync,
             },
         );
-        Some(())
+    }
+
+    /// Collects background compilations that have finished.
+    ///
+    /// Called at the top of [`Self::run`], so the completion is observed on the next call rather
+    /// than mid-call: a host's compiler finishes between turns (a browser resolves the compile
+    /// promise between tasks), and the driver keeps interpreting in the meantime.
+    fn poll_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let tickets: Vec<((u32, bool), CompileTicket)> = self
+            .pending
+            .iter()
+            .map(|(key, pending)| (*key, pending.ticket))
+            .collect();
+        for (key, ticket) in tickets {
+            match self.runtime.poll_instantiate(ticket) {
+                Compiled::Pending => {}
+                Compiled::Ready(instance) => {
+                    if let Some(pending) = self.pending.remove(&key) {
+                        self.counters.regions_async_ready += 1;
+                        self.install_region(key, key.0, instance, pending.blocks, pending.sync);
+                    }
+                }
+                Compiled::Failed(_) => {
+                    // The engine rejected the module; retrying would fail the same way, so treat
+                    // the entry as refused and let the interpreter serve it.
+                    self.pending.remove(&key);
+                    self.counters.engine_traps += 1;
+                    if self.refused.len() >= self.max_regions.saturating_mul(4).max(16) {
+                        self.refused.clear();
+                    }
+                    self.refused.insert(key);
+                }
+            }
+        }
     }
 
     /// Translates the region's blocks and emits their module.
@@ -609,12 +699,14 @@ impl WasmBackend {
 
     /// Whether running `(pc, thumb)` right now would have to compile a new region.
     ///
-    /// An entry already in the cache costs nothing. One already refused, or skipped as
-    /// unprofitable, will never be compiled, so it must not spend the host's compile quota either —
-    /// otherwise an address that can never compile would defer forever.
+    /// An entry already in the cache costs nothing. One already refused, skipped as unprofitable,
+    /// or already being compiled in the background will not start new work, so it must not spend
+    /// the host's compile quota either.
     pub fn needs_compilation(&self, pc: u32, thumb: bool) -> bool {
         let key = (pc, thumb);
-        !self.regions.contains_key(&key) && !self.refused.contains(&key)
+        !self.regions.contains_key(&key)
+            && !self.refused.contains(&key)
+            && !self.pending.contains_key(&key)
     }
 
     /// Runs one call into the region entered at the guest's current PC.
@@ -638,6 +730,8 @@ impl WasmBackend {
         budget: u64,
         may_compile: bool,
     ) -> Option<WasmRun> {
+        // Background compilations land between calls; collect them before deciding anything.
+        self.poll_pending();
         let pc = state.pc();
         let thumb = state.thumb();
         if !may_compile && self.needs_compilation(pc, thumb) {

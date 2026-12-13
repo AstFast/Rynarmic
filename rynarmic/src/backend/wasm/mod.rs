@@ -52,7 +52,7 @@ pub use layout::{
     exit_info,
 };
 pub use region::{WasmBackend, WasmCounters, WasmRun, WasmStop};
-pub use runtime::{WasmInstance, WasmRuntime, WasmRuntimeError};
+pub use runtime::{CompileTicket, Compiled, WasmInstance, WasmRuntime, WasmRuntimeError};
 
 /// Guest RAM occupies `[0, RAM_SIZE)`; the state area starts right after it.
 ///
