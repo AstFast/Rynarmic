@@ -1,6 +1,8 @@
 //! Backend abstraction.
 //!
-//! Today there is only x86-64 (`dynasm-rs`). A backend compiles a
+//! Three backends exist: x86-64 (`x64`, `dynasm-rs`), AArch64 (`aarch64`), and WebAssembly
+//! (`wasm`, behind the `wasm-backend` feature). Each is gated to the host it can emit for, so a
+//! given build normally has one. A backend compiles a
 //! [`BasicBlock`](crate::BasicBlock) to machine code; any block it cannot compile stays with the
 //! interpreter, so a backend is always allowed to cover only part of the instruction set.
 

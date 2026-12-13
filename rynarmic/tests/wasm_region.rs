@@ -17,7 +17,7 @@
 mod corpus;
 
 use corpus::{Case, SPIN_THUMB};
-use rynarmic::backend::wasm::layout::SideExit;
+use rynarmic::backend::wasm::layout::{MemoryWords, SideExit};
 use rynarmic::backend::wasm::{
     WasmBackend, WasmInstance, WasmLayout, WasmRuntime, WasmRuntimeError, WasmStop,
 };
@@ -38,13 +38,30 @@ struct WasmiInstance {
     memory: WasmiMemory,
 }
 
-impl WasmInstance for WasmiInstance {
-    fn memory(&self) -> &[u8] {
-        self.memory.data(&self.store)
+impl MemoryWords for WasmiInstance {
+    fn read_word(&mut self, addr: u32) -> Option<u32> {
+        self.memory.data_mut(&mut self.store).read_word(addr)
     }
 
-    fn memory_mut(&mut self) -> &mut [u8] {
-        self.memory.data_mut(&mut self.store)
+    fn write_word(&mut self, addr: u32, value: u32) -> bool {
+        self.memory
+            .data_mut(&mut self.store)
+            .write_word(addr, value)
+    }
+
+    fn read_bytes(&mut self, addr: u32, out: &mut [u8]) -> bool {
+        self.memory.data_mut(&mut self.store).read_bytes(addr, out)
+    }
+
+    fn write_bytes(&mut self, addr: u32, src: &[u8]) -> bool {
+        self.memory.data_mut(&mut self.store).write_bytes(addr, src)
+    }
+}
+
+impl WasmInstance for WasmiInstance {
+    /// A copy-mode host: one memory per instance, and the host moves guest pages in and out of it.
+    fn memory_mut(&mut self) -> Option<&mut [u8]> {
+        Some(self.memory.data_mut(&mut self.store))
     }
 
     fn run(&mut self, pc: u32, budget: u32) -> Result<u32, WasmRuntimeError> {
@@ -300,6 +317,255 @@ fn pull(cpu: &mut Cpu<StrictMemory>) {
     let mut linear = Vec::new();
     if cpu.wasm_flush_memory(|memory| linear = memory[..RAM].to_vec()) {
         cpu.memory.as_mut_slice().copy_from_slice(&linear);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A host that imports one memory for every instance: the `wasm32` shape.
+//
+// One `Store` and one `Memory` serve every module instance, and the `Cpu`'s guest memory is a view
+// of the same bytes, so nothing is ever copied between a "guest image" and a "module image". This
+// is what `WasmRuntime::shared_memory` promises; the copy host above is the other model.
+// ---------------------------------------------------------------------------------------------
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// The guest memory a shared host hands to `Cpu`: guest addresses go through the layout's windows
+/// into the one linear memory every instance imports.
+struct SharedGuest {
+    store: Rc<RefCell<Store<()>>>,
+    memory: WasmiMemory,
+    windows: Vec<rynarmic::backend::wasm::WasmWindow>,
+    fault_flag: *mut u32,
+    detail: Option<rynarmic::memory::AccessFault>,
+}
+
+impl SharedGuest {
+    fn new(store: Rc<RefCell<Store<()>>>, memory: WasmiMemory, layout: &WasmLayout) -> Self {
+        Self {
+            store,
+            memory,
+            windows: layout.declared().collect(),
+            fault_flag: std::ptr::null_mut(),
+            detail: None,
+        }
+    }
+
+    /// Where `addr` lives in the linear memory, if a declared window covers it.
+    fn at(&self, addr: u32, width: u32) -> Option<usize> {
+        let window = self
+            .windows
+            .iter()
+            .find(|window| window.covers(addr, width))?;
+        Some((window.host_offset + (addr - window.guest_base)) as usize)
+    }
+
+    fn fail(&mut self, addr: u32, kind: rynarmic::memory::AccessKind) {
+        self.detail = Some(rynarmic::memory::AccessFault { addr, kind });
+        if !self.fault_flag.is_null() {
+            // SAFETY: the flag belongs to the `Cpu` that is running.
+            unsafe { *self.fault_flag = 1 };
+        }
+    }
+
+    /// Reads a word straight out of the linear memory at a **host** address, bypassing the windows.
+    fn raw(&self, at: u32) -> u32 {
+        let store = self.store.borrow();
+        let memory = self.memory.data(&*store);
+        let at = at as usize;
+        u32::from_le_bytes([memory[at], memory[at + 1], memory[at + 2], memory[at + 3]])
+    }
+
+    /// Reads a word the way a host would: straight out of the linear memory, unaligned included.
+    fn peek(&self, addr: u32) -> u32 {
+        let at = self
+            .at(addr, 4)
+            .expect("the assertion reads a mapped address");
+        let store = self.store.borrow();
+        let memory = self.memory.data(&*store);
+        u32::from_le_bytes([memory[at], memory[at + 1], memory[at + 2], memory[at + 3]])
+    }
+}
+
+impl Memory for SharedGuest {
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        match self.at(addr, 1) {
+            Some(at) => {
+                let store = self.store.borrow();
+                self.memory.data(&*store)[at]
+            }
+            None => {
+                self.fail(addr, rynarmic::memory::AccessKind::Read);
+                0
+            }
+        }
+    }
+
+    fn write_u8(&mut self, addr: u32, value: u8) {
+        match self.at(addr, 1) {
+            Some(at) => {
+                let mut store = self.store.borrow_mut();
+                self.memory.data_mut(&mut *store)[at] = value;
+            }
+            None => self.fail(addr, rynarmic::memory::AccessKind::Write),
+        }
+    }
+
+    fn set_fault_flag(&mut self, slot: *mut u32) {
+        self.fault_flag = slot;
+    }
+
+    fn take_fault(&mut self) -> Option<rynarmic::memory::AccessFault> {
+        self.detail.take()
+    }
+}
+
+/// The engine side of a shared host: created once, with the memory every instance imports.
+struct SharedRuntime {
+    engine: Engine,
+    store: Rc<RefCell<Store<()>>>,
+    memory: WasmiMemory,
+    pages: u32,
+}
+
+impl SharedRuntime {
+    fn new(layout: &WasmLayout) -> Self {
+        let engine = Engine::default();
+        let mut store = Store::new(&engine, ());
+        let memory_type = MemoryType::new(layout.min_pages, layout.max_pages)
+            .expect("the layout's limits are valid");
+        let memory = WasmiMemory::new(&mut store, memory_type).expect("a fresh memory");
+        Self {
+            engine,
+            store: Rc::new(RefCell::new(store)),
+            memory,
+            pages: layout.min_pages,
+        }
+    }
+}
+
+impl WasmRuntime for SharedRuntime {
+    fn instantiate(
+        &mut self,
+        module: &[u8],
+        layout: &WasmLayout,
+    ) -> Result<Box<dyn WasmInstance>, WasmRuntimeError> {
+        // The host brings the memory; the layout's only claim on it is its declared minimum. This
+        // is the one check a shared host owes the emitter.
+        if layout.min_pages > self.pages {
+            return Err(WasmRuntimeError::new(
+                "the host's memory is smaller than the layout declares",
+            ));
+        }
+        let module = Module::new(&self.engine, module)
+            .map_err(|error| WasmRuntimeError::new(format!("{error}")))?;
+        let mut store = self.store.borrow_mut();
+        let mut linker = Linker::new(&self.engine);
+        linker
+            .define("env", "memory", self.memory)
+            .map_err(|error| WasmRuntimeError::new(format!("{error}")))?;
+        let instance = linker
+            .instantiate(&mut *store, &module)
+            .map_err(|error| WasmRuntimeError::new(format!("{error}")))?
+            .start(&mut *store)
+            .map_err(|error| WasmRuntimeError::new(format!("{error}")))?;
+        let run = instance
+            .get_typed_func::<(i32, i32), i32>(&*store, "run")
+            .map_err(|error| WasmRuntimeError::new(format!("{error}")))?;
+        drop(store);
+        Ok(Box::new(SharedInstance {
+            store: Rc::clone(&self.store),
+            run,
+            memory: self.memory,
+        }))
+    }
+
+    fn shared_memory(&self) -> bool {
+        true
+    }
+}
+
+struct SharedInstance {
+    store: Rc<RefCell<Store<()>>>,
+    run: wasmi::TypedFunc<(i32, i32), i32>,
+    memory: WasmiMemory,
+}
+
+impl MemoryWords for SharedInstance {
+    fn read_word(&mut self, addr: u32) -> Option<u32> {
+        self.memory
+            .data_mut(&mut *self.store.borrow_mut())
+            .read_word(addr)
+    }
+
+    fn write_word(&mut self, addr: u32, value: u32) -> bool {
+        self.memory
+            .data_mut(&mut *self.store.borrow_mut())
+            .write_word(addr, value)
+    }
+
+    fn read_bytes(&mut self, addr: u32, out: &mut [u8]) -> bool {
+        self.memory
+            .data_mut(&mut *self.store.borrow_mut())
+            .read_bytes(addr, out)
+    }
+
+    fn write_bytes(&mut self, addr: u32, src: &[u8]) -> bool {
+        self.memory
+            .data_mut(&mut *self.store.borrow_mut())
+            .write_bytes(addr, src)
+    }
+}
+
+impl WasmInstance for SharedInstance {
+    fn run(&mut self, pc: u32, budget: u32) -> Result<u32, WasmRuntimeError> {
+        let mut store = self.store.borrow_mut();
+        let result = self
+            .run
+            .call(&mut *store, (pc as i32, budget as i32))
+            .map_err(|error| WasmRuntimeError::new(format!("{error}")))?;
+        Ok(result as u32)
+    }
+}
+
+/// A `Cpu` whose guest memory *is* the memory its modules import, plus the runtime that drives it.
+///
+/// `layout` is taken literally: the shared memory is `min_pages` pages, and the guest's view of it
+/// is the layout's windows, so a non-identity `host_offset` still answers the guest consistently.
+fn shared_cpu(case: &Case, layout: WasmLayout) -> Cpu<SharedGuest> {
+    let runtime = SharedRuntime::new(&layout);
+    let guest = SharedGuest::new(Rc::clone(&runtime.store), runtime.memory, &layout);
+    let mut cpu = Cpu::new(guest);
+    cpu.set_jit_enabled(false);
+    corpus::install(case, &mut cpu.memory, &mut cpu.state);
+    cpu.set_wasm_runtime(Some(Box::new(runtime)), layout);
+    cpu
+}
+
+/// The layout the shared tests use by default: the fixture's flat window, but the state area and the
+/// scratch slots at deliberately unaligned offsets and no declared maximum.
+fn shared_layout() -> WasmLayout {
+    WasmLayout {
+        windows: [
+            Some(rynarmic::backend::wasm::WasmWindow {
+                guest_base: 0,
+                len: RAM as u32,
+                host_offset: 0,
+                writable: true,
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+        state_offset: 0x1_0003,
+        scratch_offset: 0x1_0103,
+        min_pages: 3,
+        max_pages: None,
     }
 }
 
@@ -2187,4 +2453,308 @@ fn a_thumb_prologue_epilogue_with_the_alu_group_matches_the_interpreter() {
         "no block needs the interpreter: {built:?}"
     );
     assert_same_guest(&plain, &fast, "thumb prologue + ALU group");
+}
+
+// ---------------------------------------------------------------------------------------------
+// G. A shared-memory host: one memory, no seeding, and calls that cross regions on their own.
+// ---------------------------------------------------------------------------------------------
+
+/// `bx lr`, the computed exit that ends a region: its successor is only known at run time.
+const BX_LR: u32 = 0xE12F_FF1E;
+/// `str r1, [r0]` then `ldr r2, [r0]`: one store, then the load that must see it.
+const STORE_THEN_LOAD: &[u32] = &[corpus::str_off(0, 1, 0), corpus::ldr(0, 2), corpus::B_SELF];
+/// `str r1, [r0]` then `bx lr`: a region whose successor only exists at run time.
+const STORE_THEN_BX: &[u32] = &[corpus::str_off(0, 1, 0), BX_LR];
+/// `ldr r2, [r0]` then `b .`: the region that has to observe the other one's store.
+const LOAD_THEN_SPIN: &[u32] = &[corpus::ldr(0, 2), corpus::B_SELF];
+/// The second region of the two-region programs, parked at `0x1020`.
+const SECOND_REGION: &[corpus::Write] = &[corpus::Write::Arm(0x1020, LOAD_THEN_SPIN)];
+/// A word in guest memory, for the copy-mode seeding test.
+const SEEDED_WORD: &[corpus::Write] = &[corpus::Write::Word(0x100, 0x42)];
+
+#[test]
+fn a_shared_host_runs_without_seeding_anything() {
+    let case = corpus::Case::new("shared-no-seed", corpus::Code::Arm(STORE_THEN_LOAD))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut cpu = shared_cpu(&case, shared_layout());
+
+    // The documented no-op: a shared host is never asked to seed, and saying so must not compile
+    // anything or spend quota.
+    cpu.set_compile_budget(Some(1));
+    assert!(
+        !cpu.wasm_sync_memory(|_| panic!("a shared host has nothing to seed")),
+        "seeding must be a no-op for a shared host"
+    );
+    assert_eq!(
+        cpu.compile_budget(),
+        Some(1),
+        "a no-op must not spend compile quota"
+    );
+    cpu.set_compile_budget(None);
+    assert!(
+        !cpu.wasm_flush_memory(|_| panic!("a shared host has nothing to flush")),
+        "flushing must be a no-op for a shared host"
+    );
+
+    let outcome = cpu.run_wasm(8);
+    assert_eq!(outcome.stop, WasmStop::Budget);
+    assert!(outcome.executed > 0, "the shared host ran compiled code");
+    assert_eq!(
+        cpu.state.r[2], 0x42,
+        "the load saw the store through the shared memory"
+    );
+    assert_eq!(cpu.memory.peek(0x100), 0x42);
+}
+
+#[test]
+fn a_store_in_one_region_is_visible_to_the_next_one_without_a_flush() {
+    let case = corpus::Case::new("shared-two-regions", corpus::Code::Arm(STORE_THEN_BX))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42), (14, 0x1020)]))
+        .writes(SECOND_REGION);
+    let mut cpu = shared_cpu(&case, shared_layout());
+
+    // Two instructions, so the first call stops at the region boundary on its budget.
+    let first = cpu.run_wasm(2);
+    assert_eq!(first.stop, WasmStop::Budget);
+    assert_eq!(first.executed, 2);
+    assert_eq!(cpu.state.pc(), 0x1020, "`bx lr` left for the second region");
+    assert_eq!(cpu.state.r[2], 0, "the load has not run yet");
+
+    // No seeding between the calls: the second region already holds the first one's store.
+    let second = cpu.run_wasm(8);
+    assert!(second.executed > 0);
+    assert_eq!(
+        cpu.state.r[2], 0x42,
+        "the second region read what the first one wrote"
+    );
+}
+
+#[test]
+fn one_call_crosses_from_a_cached_region_into_the_next_with_a_shared_memory() {
+    let case = corpus::Case::new("shared-cached-chain", corpus::Code::Arm(STORE_THEN_BX))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42), (14, 0x1020)]))
+        .writes(SECOND_REGION);
+    let mut cpu = shared_cpu(&case, shared_layout());
+
+    // Compile the second region on its own, then rewind: both entries are cached now, and the
+    // second one has never seen this call's store.
+    cpu.state.set_pc(0x1020);
+    let _ = cpu.run_wasm(2);
+    cpu.state.set_pc(0x1000);
+    cpu.state.r[2] = 0;
+    assert!(
+        cpu.wasm_backend()
+            .unwrap()
+            .region_blocks(0x1020, false)
+            .is_some()
+    );
+
+    // One call, no host involvement: the driver leaves the first region on `bx lr`, sees that the
+    // next entry is cached, and keeps going.
+    let run = cpu.run_wasm(16);
+    assert_eq!(run.stop, WasmStop::Budget);
+    assert!(
+        run.executed >= 3,
+        "one call ran both regions, executed = {}",
+        run.executed
+    );
+    assert_eq!(
+        cpu.state.r[2], 0x42,
+        "a cached region entered inside the call still observed the store"
+    );
+    assert!(
+        cpu.wasm_backend()
+            .unwrap()
+            .region_blocks(0x1000, false)
+            .is_some(),
+        "the first region is cached"
+    );
+}
+
+#[test]
+fn a_side_exit_keeps_its_record_and_pre_instruction_state_with_a_shared_memory() {
+    let case = corpus::Case::new("shared-side-exit", corpus::Code::Arm(LOAD_THEN_SPIN))
+        .regs(corpus::regs(&[(0, 0x2_0000), (2, 0xCAFE_BABE)]));
+    let mut cpu = shared_cpu(&case, shared_layout());
+
+    let outcome = cpu.run_wasm(8);
+    match outcome.stop {
+        WasmStop::SideExit(exit) => {
+            assert_eq!(exit.pc, 0x1000, "PC of the accessing instruction");
+            assert_eq!(exit.addr, 0x2_0000);
+            assert_eq!(exit.width, 4);
+            assert!(!exit.write);
+        }
+        other => panic!("expected a side exit, got {other:?}"),
+    }
+    assert_eq!(cpu.state.pc(), 0x1000);
+    assert_eq!(
+        cpu.state.r[2], 0xCAFE_BABE,
+        "the register file is what it was before the instruction ran"
+    );
+}
+
+#[test]
+fn the_budget_accounting_is_the_same_under_a_shared_memory() {
+    let case = corpus::Case::new("shared-budget", corpus::Code::Arm(&[corpus::B_SELF]));
+
+    // The copy host, seeded, and the shared host, not seeded: same code, same accounting.
+    let mut copy = compiled(&case);
+    push(&mut copy);
+    let copy_run = copy.run_wasm(10);
+
+    let mut shared = shared_cpu(&case, shared_layout());
+    let shared_run = shared.run_wasm(10);
+
+    assert_eq!(copy_run.stop, WasmStop::Budget);
+    assert_eq!(shared_run.stop, WasmStop::Budget);
+    assert_eq!(
+        shared_run.executed, copy_run.executed,
+        "a shared memory changes where the image comes from, not what a block costs"
+    );
+    assert!(shared_run.executed > 0);
+}
+
+#[test]
+fn arbitrary_offsets_and_no_maximum_pages_compile_and_run() {
+    // No page alignment anywhere, the state area in the middle of a page, and a memory the host may
+    // grow: all three are what a shared host is allowed to do.
+    let layout = WasmLayout {
+        windows: [
+            Some(rynarmic::backend::wasm::WasmWindow {
+                guest_base: 0,
+                len: 0x8000,
+                host_offset: 0x2100,
+                writable: true,
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+        state_offset: 0x9001,
+        scratch_offset: 0x9101,
+        min_pages: 3,
+        max_pages: None,
+    };
+    let case = corpus::Case::new(
+        "shared-unaligned-offsets",
+        corpus::Code::Arm(STORE_THEN_LOAD),
+    )
+    .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut cpu = shared_cpu(&case, layout);
+
+    let run = cpu.run_wasm(8);
+    assert_eq!(run.stop, WasmStop::Budget);
+    assert_eq!(cpu.state.r[2], 0x42);
+    // The store landed at `host_offset + 0x100`, i.e. the emitter rebased rather than assuming the
+    // window was identity-mapped or aligned.
+    assert_eq!(cpu.memory.raw(0x2100 + 0x100), 0x42);
+    assert_eq!(cpu.memory.peek(0x100), 0x42);
+}
+
+#[test]
+fn a_copy_call_stops_at_a_region_it_did_not_seed() {
+    // The copy model's one-line rule: a call may continue into the region it just ran, and into no
+    // other. The second region below is *cached* and holds a stale image, which is exactly the case
+    // the rule exists for — continuing would run it on bytes this call never seeded.
+    let case = corpus::Case::new(
+        "copy-stops-at-the-boundary",
+        corpus::Code::Arm(STORE_THEN_BX),
+    )
+    .regs(corpus::regs(&[(0, 0x100), (1, 0x42), (14, 0x1020)]))
+    .writes(SECOND_REGION);
+    let mut cpu = compiled(&case);
+
+    // Teach the second region an older value for 0x100, and compile it.
+    cpu.memory.write_u32(0x100, 0x99);
+    cpu.state.set_pc(0x1020);
+    push(&mut cpu);
+    let _ = cpu.run_wasm(2);
+    assert_eq!(
+        cpu.state.r[2], 0x99,
+        "the second region read what it was seeded with"
+    );
+
+    // Rewind to the store, change the guest's word, and seed only that region.
+    cpu.state.r[2] = 0;
+    cpu.state.set_pc(0x1000);
+    cpu.memory.write_u32(0x100, 0x42);
+    push(&mut cpu);
+
+    let run = cpu.run_wasm(64);
+    assert_eq!(
+        run.executed, 2,
+        "the call ran the first region and stopped at the boundary"
+    );
+    assert_eq!(cpu.state.pc(), 0x1020);
+    assert_eq!(
+        cpu.state.r[2], 0,
+        "the cached second region was not run on the image it was seeded with earlier"
+    );
+}
+
+#[test]
+fn an_interpreted_block_does_not_hand_into_a_region_it_did_not_seed() {
+    // The interpreter path makes the same hand-over as the compiled one. With the compile quota
+    // spent, the first block is interpreted; the region it falls into is cached but still holds the
+    // image an earlier call seeded, so continuing would read the wrong bytes.
+    let case = corpus::Case::new(
+        "copy-interpreted-hand-over",
+        corpus::Code::Arm(STORE_THEN_BX),
+    )
+    .regs(corpus::regs(&[(0, 0x100), (1, 0x42), (14, 0x1020)]))
+    .writes(SECOND_REGION);
+    let mut cpu = compiled(&case);
+
+    // Compile the second region against an older value of 0x100.
+    cpu.memory.write_u32(0x100, 0x99);
+    cpu.state.set_pc(0x1020);
+    push(&mut cpu);
+    let _ = cpu.run_wasm(2);
+    assert_eq!(cpu.state.r[2], 0x99);
+
+    // Rewind, change the guest's word, and spend the quota so the first block is interpreted.
+    cpu.state.r[2] = 0;
+    cpu.state.set_pc(0x1000);
+    cpu.memory.write_u32(0x100, 0x42);
+    cpu.set_compile_budget(Some(0));
+
+    let run = cpu.run_wasm(64);
+    assert_eq!(run.stop, WasmStop::CompileBudget);
+    assert_eq!(
+        run.executed, 2,
+        "the interpreted block ran and nothing else"
+    );
+    assert_eq!(cpu.state.pc(), 0x1020);
+    assert_eq!(
+        cpu.state.r[2], 0,
+        "the cached region was not entered on the image it was seeded with earlier"
+    );
+}
+
+#[test]
+fn a_copy_host_still_has_to_seed_the_module_memory() {
+    let case = corpus::Case::new("copy-needs-seeding", corpus::Code::Arm(LOAD_THEN_SPIN))
+        .regs(corpus::regs(&[(0, 0x100)]))
+        .writes(SEEDED_WORD);
+
+    // Without `push` the module reads its own zeroed memory, not the guest's bytes.
+    let mut unseeded = compiled(&case);
+    let run = unseeded.run_wasm(4);
+    assert!(run.executed > 0);
+    assert_eq!(
+        unseeded.state.r[2], 0,
+        "the copy model reads nothing until the host seeds it"
+    );
+
+    // With `push` it reads the guest's word — the same program, the same layout.
+    let mut seeded = compiled(&case);
+    push(&mut seeded);
+    let run = seeded.run_wasm(4);
+    assert!(run.executed > 0);
+    assert_eq!(seeded.state.r[2], 0x42);
 }

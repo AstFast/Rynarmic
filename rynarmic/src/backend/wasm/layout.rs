@@ -14,8 +14,6 @@
 //!
 //! For every window `w`:
 //!
-//! * `w.host_offset % PAGE_SIZE == 0` — a host that maps pages can place it without a shifted
-//!   copy;
 //! * the linear memory holds byte-for-byte what [`Memory::read_u8`](crate::Memory::read_u8) would
 //!   return at `[w.host_offset, w.host_offset + w.len)` for guest `[w.guest_base, w.guest_base +
 //!   w.len)`;
@@ -27,6 +25,12 @@
 //!   read-only window and side-exits instead — a watchpointed or ROM window therefore never takes
 //!   a write behind the host's back;
 //! * windows are disjoint in **guest** space, and the emitter matches them in declaration order.
+//!
+//! Page alignment of `host_offset` ([`WasmLayout::plan`] produces it) is a **copy-host** convenience,
+//! not something the emitter needs: the paged guard rebases with `T3 + host_offset` and never
+//! assumes the result is aligned, and a WebAssembly `align` immediate is a hint. A host that shares
+//! one memory can therefore put a window, the state area and the scratch slots anywhere it likes —
+//! see [`crate::backend::wasm::WasmRuntime::shared_memory`].
 //!
 //! Whether the guest RAM is a copy, a shared buffer or a view is the host's business. The module
 //! only ever touches the linear memory, so the host has to sync guest writes back out of it — but
@@ -47,7 +51,8 @@ pub struct WasmWindow {
     pub guest_base: u32,
     /// The window's size in bytes. Zero-length windows do not exist (they would guard nothing).
     pub len: u32,
-    /// Where `guest_base` lives in the linear memory; a multiple of [`PAGE_SIZE`].
+    /// Where `guest_base` lives in the linear memory. Page-aligned when [`WasmLayout::plan`]
+    /// assigned it; any offset for a host that lays its own memory out.
     pub host_offset: u32,
     /// Whether the host allows stores. A read-only window answers "not in a window" to a store
     /// guard, so the store leaves for a side exit instead of being inlined.
@@ -251,20 +256,27 @@ impl WasmLayout {
         self.windows.iter().flatten().copied()
     }
 
-    /// The length of a writable window anchored at guest address 0, if the layout has one.
+    /// The length of a writable window that is **identity-mapped at guest address 0**, if the
+    /// layout has one.
     ///
     /// The merged memory guard (one compare covering a run of accesses with a shared base register)
-    /// can only be expressed for a window starting at 0, because it checks only an upper bound.
-    /// Every other layout gets per-access guards, which are always correct and cost one extra
-    /// compare per access.
+    /// skips window selection altogether: the accesses that follow read and write the address the
+    /// guest named, so it is only correct for a window whose `host_offset` is also 0. A zero
+    /// `guest_base` alone is not enough — a shared-memory host may place page 0 anywhere in its
+    /// linear memory. Every other layout gets per-access guards, which are always correct and cost
+    /// one extra compare per access.
     pub fn flat_merge_limit(&self) -> Option<u32> {
         self.declared()
-            .find(|w| w.guest_base == 0 && w.writable)
+            .find(|w| w.guest_base == 0 && w.host_offset == 0 && w.writable)
             .map(|w| w.len)
             .filter(|len| *len >= 4)
     }
 
-    /// The linear memory the module imports, in bytes.
+    /// The linear memory the module imports, in bytes: `min_pages` worth.
+    ///
+    /// A **copy host** sizes its buffer with this. A **shared-memory host** ignores it — it brings a
+    /// memory of its own and only has to satisfy [`WasmLayout::min_pages`] (and
+    /// [`WasmLayout::max_pages`], when it is declared).
     pub fn byte_len(&self) -> u32 {
         self.min_pages * PAGE_SIZE
     }
@@ -308,8 +320,8 @@ impl WasmLayout {
     /// "breakpoint" rather than `SVC`, and the low 24 bits carry the immediate. Reading it through
     /// this function rather than testing the bits by hand is what keeps the module and the core from
     /// disagreeing about a word they both own.
-    pub fn read_exception(&self, memory: &[u8]) -> Option<(bool, u32)> {
-        let marker = read_word(memory, self.exception_addr())?;
+    pub fn read_exception<M: MemoryWords + ?Sized>(&self, memory: &mut M) -> Option<(bool, u32)> {
+        let marker = memory.read_word(self.exception_addr())?;
         if marker & (1 << 31) == 0 {
             return None;
         }
@@ -317,8 +329,8 @@ impl WasmLayout {
     }
 
     /// Clears the marker, so the next call cannot mistake it for a fresh one.
-    pub fn clear_exception(&self, memory: &mut [u8]) {
-        write_word(memory, self.exception_addr(), 0);
+    pub fn clear_exception<M: MemoryWords + ?Sized>(&self, memory: &mut M) {
+        memory.write_word(self.exception_addr(), 0);
     }
 
     /// Address of the instruction budget.
@@ -365,15 +377,15 @@ impl WasmLayout {
     }
 
     /// Reads the side-exit record out of `memory`, if the status word says one is pending.
-    pub fn read_side_exit(&self, memory: &[u8]) -> Option<SideExit> {
-        let status = read_word(memory, self.status_addr())?;
+    pub fn read_side_exit<M: MemoryWords + ?Sized>(&self, memory: &mut M) -> Option<SideExit> {
+        let status = memory.read_word(self.status_addr())?;
         if status != STATUS_SIDE_EXIT {
             return None;
         }
-        let info = read_word(memory, self.exit_info_addr())?;
+        let info = memory.read_word(self.exit_info_addr())?;
         Some(SideExit {
-            pc: read_word(memory, self.exit_pc_addr())?,
-            addr: read_word(memory, self.exit_addr_addr())?,
+            pc: memory.read_word(self.exit_pc_addr())?,
+            addr: memory.read_word(self.exit_addr_addr())?,
             width: exit_width(info),
             write: exit_is_write(info),
         })
@@ -382,8 +394,97 @@ impl WasmLayout {
     /// Clears the side-exit status word. The module does this on entry; the CPU-side runner does it
     /// too, so a module that trapped before reaching its first instruction cannot leave a stale
     /// record behind.
-    pub fn clear_side_exit(&self, memory: &mut [u8]) {
-        write_word(memory, self.status_addr(), 0);
+    pub fn clear_side_exit<M: MemoryWords + ?Sized>(&self, memory: &mut M) {
+        memory.write_word(self.status_addr(), 0);
+    }
+}
+
+/// Word and byte access to a module's linear memory, **by offset rather than by slice**.
+///
+/// This is the shape a `wasm32` host needs. A nested module can only import a whole memory, and on
+/// `wasm32` the only memory a host can share is the running module's own, whose base is address
+/// zero — a Rust slice cannot start there (`slice::from_raw_parts` rejects a null pointer), so a
+/// slice-based seam forces the copy model. Offsets work in both worlds: a copy-mode host answers
+/// out of its own buffer, a shared-memory host answers out of its linear memory at `addr`.
+///
+/// Out-of-range is a value, not a panic: `read_word`/`read_bytes` answer `None`/`false`, and the
+/// write side answers `false`, so a host whose memory is smaller than the layout declares fails
+/// where it can be seen instead of trapping in the middle of a call.
+///
+/// Hosts that build a Rust slice over their own linear memory must read and write words with
+/// `read_unaligned`/`write_unaligned`: the state area's offsets are chosen by the layout and are
+/// **not** required to be aligned, so a `&[u32]` view over it would be undefined behaviour.
+pub trait MemoryWords {
+    /// Reads the little-endian word at `addr`. `None` when `addr..addr + 4` is outside the memory.
+    fn read_word(&mut self, addr: u32) -> Option<u32>;
+
+    /// Writes the little-endian word at `addr`. `false` when `addr..addr + 4` is outside the
+    /// memory (nothing is written).
+    fn write_word(&mut self, addr: u32, value: u32) -> bool;
+
+    /// Copies `out.len()` bytes from `addr`. `false` when the range is outside the memory.
+    fn read_bytes(&mut self, addr: u32, out: &mut [u8]) -> bool;
+
+    /// Copies `src` to `addr`. `false` when the range is outside the memory.
+    fn write_bytes(&mut self, addr: u32, src: &[u8]) -> bool;
+}
+
+impl MemoryWords for [u8] {
+    fn read_word(&mut self, addr: u32) -> Option<u32> {
+        let start = addr as usize;
+        let bytes = self.get(start..start + 4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn write_word(&mut self, addr: u32, value: u32) -> bool {
+        let start = addr as usize;
+        match self.get_mut(start..start + 4) {
+            Some(slot) => {
+                slot.copy_from_slice(&value.to_le_bytes());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn read_bytes(&mut self, addr: u32, out: &mut [u8]) -> bool {
+        let start = addr as usize;
+        match self.get(start..start + out.len()) {
+            Some(bytes) => {
+                out.copy_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn write_bytes(&mut self, addr: u32, src: &[u8]) -> bool {
+        let start = addr as usize;
+        match self.get_mut(start..start + src.len()) {
+            Some(slot) => {
+                slot.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl MemoryWords for Vec<u8> {
+    fn read_word(&mut self, addr: u32) -> Option<u32> {
+        self.as_mut_slice().read_word(addr)
+    }
+
+    fn write_word(&mut self, addr: u32, value: u32) -> bool {
+        self.as_mut_slice().write_word(addr, value)
+    }
+
+    fn read_bytes(&mut self, addr: u32, out: &mut [u8]) -> bool {
+        self.as_mut_slice().read_bytes(addr, out)
+    }
+
+    fn write_bytes(&mut self, addr: u32, src: &[u8]) -> bool {
+        self.as_mut_slice().write_bytes(addr, src)
     }
 }
 
@@ -463,19 +564,6 @@ impl std::error::Error for LayoutError {}
 
 const fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
-}
-
-fn read_word(memory: &[u8], addr: u32) -> Option<u32> {
-    let start = addr as usize;
-    let bytes = memory.get(start..start + 4)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn write_word(memory: &mut [u8], addr: u32, value: u32) {
-    let start = addr as usize;
-    if let Some(slot) = memory.get_mut(start..start + 4) {
-        slot.copy_from_slice(&value.to_le_bytes());
-    }
 }
 
 #[cfg(test)]
@@ -576,17 +664,13 @@ mod tests {
     fn side_exit_record_round_trips() {
         let layout = WasmLayout::default();
         let mut memory = vec![0u8; layout.byte_len() as usize];
-        assert_eq!(layout.read_side_exit(&memory), None);
-        write_word(&mut memory, layout.status_addr(), STATUS_SIDE_EXIT);
-        write_word(&mut memory, layout.exit_pc_addr(), 0x1234);
-        write_word(&mut memory, layout.exit_addr_addr(), 0xDEAD_BEEF);
-        write_word(
-            &mut memory,
-            layout.exit_info_addr(),
-            exit_info(2, true, false),
-        );
+        assert_eq!(layout.read_side_exit(&mut memory), None);
+        memory.write_word(layout.status_addr(), STATUS_SIDE_EXIT);
+        memory.write_word(layout.exit_pc_addr(), 0x1234);
+        memory.write_word(layout.exit_addr_addr(), 0xDEAD_BEEF);
+        memory.write_word(layout.exit_info_addr(), exit_info(2, true, false));
         assert_eq!(
-            layout.read_side_exit(&memory),
+            layout.read_side_exit(&mut memory),
             Some(SideExit {
                 pc: 0x1234,
                 addr: 0xDEAD_BEEF,
@@ -595,9 +679,68 @@ mod tests {
             })
         );
         layout.clear_side_exit(&mut memory);
-        assert_eq!(layout.read_side_exit(&memory), None);
+        assert_eq!(layout.read_side_exit(&mut memory), None);
         assert_eq!(exit_width(exit_info(0, false, false)), 1);
         assert_eq!(exit_width(exit_info(1, false, false)), 2);
         assert!(!exit_is_write(exit_info(2, false, true)));
+    }
+
+    #[test]
+    fn out_of_range_words_are_reported_rather_than_written() {
+        let mut memory = vec![0u8; 8];
+        assert_eq!(memory.read_word(0), Some(0));
+        assert_eq!(memory.read_word(5), None, "5..9 does not fit in 8 bytes");
+        assert!(!memory.write_word(5, 1));
+        assert!(!memory.write_bytes(7, &[1, 2]));
+        assert!(memory.write_bytes(4, &[0xAA, 0xBB, 0xCC, 0xDD]));
+        assert_eq!(memory.read_word(4), Some(0xDDCC_BBAA));
+        let mut out = [0u8; 2];
+        assert!(memory.read_bytes(4, &mut out));
+        assert_eq!(out, [0xAA, 0xBB]);
+        assert!(!memory.read_bytes(7, &mut out));
+    }
+
+    #[test]
+    fn a_layout_may_put_everything_at_arbitrary_offsets() {
+        // What a shared-memory host does: no page alignment anywhere, no `max_pages`.
+        let layout = WasmLayout {
+            windows: [
+                Some(WasmWindow {
+                    guest_base: 0,
+                    len: 0x1000,
+                    host_offset: 0x62,
+                    writable: true,
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            state_offset: 0x1043,
+            scratch_offset: 0x1143,
+            min_pages: 1,
+            max_pages: None,
+        };
+        assert_eq!(layout.r_addr(0), 0x1043);
+        assert_eq!(layout.pc_slot_addr(), 0x1143);
+        // The state area and the scratch slots still clear each other.
+        assert!(
+            layout.state_offset + std::mem::size_of::<ArmState>() as u32 <= layout.scratch_offset
+        );
+        // `read_side_exit` works at an unaligned address (the offsets above are odd).
+        let mut memory = vec![0u8; layout.scratch_offset as usize + SCRATCH_LEN as usize];
+        memory.write_word(layout.status_addr(), STATUS_SIDE_EXIT);
+        memory.write_word(layout.exit_pc_addr(), 0x42);
+        memory.write_word(layout.exit_addr_addr(), 0x43);
+        memory.write_word(layout.exit_info_addr(), exit_info(0, false, false));
+        assert_eq!(
+            layout
+                .read_side_exit(&mut memory)
+                .map(|exit| (exit.pc, exit.width)),
+            Some((0x42, 1))
+        );
     }
 }

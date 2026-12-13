@@ -169,7 +169,7 @@ fn tape(case: &Case, label: &str) -> Vec<Frame> {
         let module = compile(&blocks, pc, &layout);
         patch_call(&layout, &mut linear, pc, remaining);
         let before = linear.clone();
-        let (after, returned) = run_wasmi(&module, &layout, &before, pc, remaining)
+        let (mut after, returned) = run_wasmi(&module, &layout, &before, pc, remaining)
             .unwrap_or_else(|error| panic!("{label}: wasmi: {error}"));
 
         let executed = i64::from(remaining) - i64::from(word(&after, layout.budget_addr()));
@@ -187,7 +187,7 @@ fn tape(case: &Case, label: &str) -> Vec<Frame> {
             break;
         }
         if word(&after, layout.status_addr()) == STATUS_SIDE_EXIT
-            || layout.read_exception(&after).is_some()
+            || layout.read_exception(&mut after).is_some()
         {
             break;
         }

@@ -1302,12 +1302,22 @@ impl<M: Memory> Cpu<M> {
     /// Runs `sync` on the linear memory of the region at the guest's current PC, compiling it if
     /// needed, so a host can write its guest pages into the module before a call.
     ///
+    /// **Copy mode only.** A host that declared
+    /// [`WasmRuntime::shared_memory`] already has
+    /// its bytes in the module — the module imports the host's own memory — so there is nothing to
+    /// seed: this returns `false`, runs nothing, and does not compile or spend quota. Calling it is
+    /// harmless, which is what lets one host loop serve both models.
+    ///
     /// Returns `false` when the entry cannot be compiled (nothing was touched).
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_sync_memory(&mut self, sync: impl FnOnce(&mut [u8])) -> bool {
         let Some(mut backend) = self.wasm.take() else {
             return false;
         };
+        if backend.shared_memory() {
+            self.wasm = Some(backend);
+            return false;
+        }
         let pc = self.state.pc();
         let thumb = self.state.thumb();
         // Seeding needs the region to exist, so this may have to compile it — and that is work the
@@ -1323,6 +1333,9 @@ impl<M: Memory> Cpu<M> {
 
     /// Runs `flush` on the linear memory of the region the last [`Cpu::run_wasm`] call entered, so a
     /// host can read guest writes back into its own pages.
+    ///
+    /// **Copy mode only.** A shared-memory host gets `false`: there is no per-region copy, the
+    /// module wrote into the host's own bytes.
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_flush_memory(&mut self, flush: impl FnOnce(&mut [u8])) -> bool {
         let Some(backend) = self.wasm.as_mut() else {
@@ -1348,20 +1361,27 @@ impl<M: Memory> Cpu<M> {
     /// The budget is charged per whole block, so `executed` may exceed `max_instructions` by at most
     /// one block — the same policy as [`Cpu::run_cached`].
     ///
-    /// # One region per call
+    /// # How far one call reaches
     ///
-    /// A call runs inside **at most one** region. When the guest reaches an address that has no
-    /// region yet, the call ends there — `executed` still counts everything that ran — instead of
-    /// building the next one. That is not a limitation of the driver but of the memory model: a
-    /// region is a module instance with its own linear memory, and this crate never copies guest
-    /// RAM, so the next image has to be seeded by the host. The shape of a host loop is therefore
+    /// It depends on who owns the linear memory, which the host states once through
+    /// [`WasmRuntime::shared_memory`].
+    ///
+    /// Under the **copy model** (the default) a call runs inside **at most one** region. A region is
+    /// a module instance with its own linear memory, and this crate never copies guest RAM, so when
+    /// the guest leaves the region it just ran, the call ends there — `executed` still counts
+    /// everything that ran — and the next image is the host's to seed:
     ///
     /// ```text
     /// seed (wasm_sync_memory) -> run_wasm -> flush (wasm_flush_memory) -> repeat
     /// ```
     ///
-    /// and it repeats until `executed` stops advancing or the guest stops. Seeding the same region
-    /// twice is cheap: a cached region costs no compile quota.
+    /// Under a **shared memory** every instance addresses the same bytes the guest and the host do,
+    /// so a call runs from region to region until the budget or an exit stops it, compiling later
+    /// entries in place. There is nothing to seed or flush, and the host loop is just
+    /// `run_wasm` -> repeat.
+    ///
+    /// Either way the loop repeats until `executed` stops advancing or the guest stops. Seeding the
+    /// same region twice is cheap: a cached region costs no compile quota.
     ///
     /// # What the host should look at, and what it must do
     ///
@@ -1410,6 +1430,10 @@ impl<M: Memory> Cpu<M> {
         // distinct stop reason so a host can tell "the guest ran out of work" from "the guest ran
         // out of *compile budget* and there is still code to compile".
         let mut deferred = false;
+        // The region this call entered, if any. Only that one still holds this call's image under
+        // the copy model; the backend's own `last` outlives the call and would answer for a region
+        // a *previous* call seeded.
+        let mut ran: Option<(u32, bool)> = None;
         self.state.materialize_lazy_flags();
         while executed < max_instructions {
             let pc = self.state.pc();
@@ -1428,17 +1452,21 @@ impl<M: Memory> Cpu<M> {
             ) {
                 Some(run) if run.executed > 0 => {
                     executed += run.executed;
+                    ran = Some((pc, thumb));
                     match run.stop {
                         WasmStop::Budget => {
-                            // The region ran out of its own budget. Stay in it — its linear memory
-                            // still holds the image the host seeded — unless the guest moved to an
-                            // address that has no region yet. A new region is a new module with its
-                            // own linear memory, and filling that is the host's job (this crate
-                            // never copies guest RAM), so hand control back instead of running on
-                            // a stale image.
+                            // The region ran out of its own budget. Whether the call may keep going
+                            // depends on who owns the memory:
+                            //
+                            // * shared: every instance addresses the same bytes the guest does, so
+                            //   the next region already sees this one's stores — run straight on,
+                            //   whether it was cached or has to be compiled now;
+                            // * copy: only the region just run holds this call's image. A different
+                            //   one is a different module whose memory nobody filled, so hand
+                            //   control back and let the host seed it.
                             let next_pc = self.state.pc();
                             let next_thumb = self.state.thumb();
-                            if backend.needs_compilation(next_pc, next_thumb) {
+                            if !backend.shared_memory() && ran != Some((next_pc, next_thumb)) {
                                 break;
                             }
                             continue;
@@ -1505,10 +1533,11 @@ impl<M: Memory> Cpu<M> {
                 // `pc` and decide.
                 break;
             }
-            // The interpreter may have landed on an address with no region. Running that one would
-            // use a linear memory the host has not seeded yet, so stop here and let it seed — the
-            // same hand-over the compiled path makes when a region hands over to another.
-            if backend.needs_compilation(self.state.pc(), self.state.thumb()) {
+            // The interpreter may have landed somewhere the host has not readied. Under the copy
+            // model that means the region it just left (or any other) does not hold this call's
+            // image, so stop and let the host seed: the same hand-over the compiled path makes.
+            // With a shared memory there is nothing to ready.
+            if !backend.shared_memory() && ran != Some((self.state.pc(), self.state.thumb())) {
                 break;
             }
         }

@@ -40,11 +40,21 @@
 //!
 //! Guest RAM is not copied: the module indexes the linear memory the host filled, and writes into
 //! it in place; keeping that in sync with the host's pages is the host's job (see
-//! [`super::layout`]). Each region is a separate instance with its own memory, so a call never
-//! crosses from one region into another — reaching an address that has no region yet ends the call
-//! so the host can seed the next image. A host loop is seed, run, flush. Per call this runner moves
-//! only registers, `CPSR`, `SPSR`, `PC`, the budget, the side-exit record and the
-//! pending-exception marker.
+//! [`super::layout`]). Per call this runner moves only registers, `CPSR`, `SPSR`, `PC`, the budget,
+//! the side-exit record and the pending-exception marker, and it moves them through
+//! [`super::layout::MemoryWords`] rather than a slice, so a `wasm32` host can answer out of its own
+//! linear memory.
+//!
+//! # Copy hosts and shared-memory hosts
+//!
+//! Under the **copy model** ([`super::WasmRuntime::shared_memory`] false, the default) each region
+//! is a separate instance with its own memory, so a call cannot cross into a region nobody seeded:
+//! the driver ends the call at the boundary and the host loop is seed, run, flush.
+//!
+//! Under a **shared memory** every instance addresses the same bytes the guest does, so no seeding
+//! is needed and the driver may keep going from one region into the next inside a single call. The
+//! two copy hooks ([`WasmBackend::with_memory`], [`WasmBackend::last_region_memory_mut`]) then
+//! answer `None`, and [`crate::Cpu::wasm_sync_memory`] is a documented no-op.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -54,7 +64,7 @@ use crate::ir::{Address, IrOp, Value};
 use crate::memory::Memory;
 use crate::state::ArmState;
 
-use super::layout::{SideExit, WasmLayout};
+use super::layout::{MemoryWords, SideExit, WasmLayout};
 use super::runtime::{WasmInstance, WasmRuntime, WasmRuntimeError};
 use super::{BatchOptions, compile_batch_inline_with_layout};
 
@@ -244,6 +254,9 @@ pub struct WasmBackend {
     options: BatchOptions,
     max_regions: usize,
     max_modules: usize,
+    /// Whether the host declared one live memory shared by every instance
+    /// ([`super::WasmRuntime::shared_memory`]), read once in [`WasmBackend::new`].
+    shared: bool,
 }
 
 /// The blocks a region entered at `(entry_pc, thumb)` holds, in slot order.
@@ -287,6 +300,7 @@ pub fn plan_region<M: Memory>(entry_pc: u32, thumb: bool, memory: &mut M) -> Vec
 impl WasmBackend {
     /// A backend that compiles with the measured-best portable options.
     pub fn new(runtime: Box<dyn WasmRuntime>, layout: WasmLayout) -> Self {
+        let shared = runtime.shared_memory();
         Self {
             runtime,
             layout,
@@ -300,7 +314,18 @@ impl WasmBackend {
             options: BatchOptions::default(),
             max_regions: MAX_CACHED_REGIONS,
             max_modules: MAX_CACHED_MODULES,
+            shared,
         }
+    }
+
+    /// Whether the host declared one memory shared by every instance.
+    ///
+    /// Decided by [`super::WasmRuntime::shared_memory`] when the backend was built. When true there
+    /// is nothing to seed: the guest, every region and the host all address the same bytes, so
+    /// [`crate::Cpu::wasm_sync_memory`] and [`crate::Cpu::wasm_flush_memory`] are no-ops and a call
+    /// may run from region to region.
+    pub fn shared_memory(&self) -> bool {
+        self.shared
     }
 
     /// The layout every compiled region is built for.
@@ -362,6 +387,9 @@ impl WasmBackend {
     /// used up it returns `None` and counts a deferral instead of compiling anyway. A host that
     /// refreshes its quota per slice therefore builds at most that many regions per slice, whether
     /// they are built here or inside a run.
+    /// A shared-memory host has nothing to seed — the module already sees the host's bytes — so
+    /// this answers `None` there without compiling anything or spending quota. [`Self::shared_memory`]
+    /// tells that apart from "the entry cannot be compiled".
     pub fn with_memory<M: Memory, R>(
         &mut self,
         pc: u32,
@@ -370,22 +398,27 @@ impl WasmBackend {
         may_compile: bool,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> Option<R> {
+        if self.shared {
+            return None;
+        }
         if !may_compile && self.needs_compilation(pc, thumb) {
             self.counters.regions_deferred += 1;
             return None;
         }
         self.region_for(pc, thumb, guest)?;
         let region = self.regions.get_mut(&(pc, thumb))?;
-        Some(f(region.instance.memory_mut()))
+        Some(f(region.instance.memory_mut()?))
     }
 
     /// The linear memory of the region the last call entered.
     ///
     /// A host reads its guest writes back out through this after [`Self::run`]: every region returns
     /// to the same memory image, so one flush covers whatever ran.
+    /// `None` when no call has run yet, or when the host is a shared-memory host: there is no
+    /// per-instance copy to flush.
     pub fn last_region_memory_mut(&mut self) -> Option<&mut [u8]> {
         let key = self.last?;
-        Some(self.regions.get_mut(&key)?.instance.memory_mut())
+        self.regions.get_mut(&key)?.instance.memory_mut()
     }
 
     /// The block starts the cached region entered at `(pc, thumb)` dispatches to, if it is cached.
@@ -622,28 +655,23 @@ impl WasmBackend {
         self.last = Some((pc, thumb));
         let region = self.regions.get_mut(&(pc, thumb))?;
         let sync = region.sync;
-        let synced = sync_in(
-            region.instance.memory_mut(),
-            &self.layout,
-            state,
-            budget,
-            sync,
-        );
+        let layout = self.layout;
+        let instance = &mut *region.instance;
+        let synced = sync_in(instance, &layout, state, budget, sync);
         self.counters.state_sync_words += synced;
-        let result = region.instance.run(pc, budget);
+        let result = instance.run(pc, budget);
         let mut executed = 0u64;
         let stop = match result {
             Ok(returned_pc) => {
-                let memory = region.instance.memory_mut();
-                self.counters.state_sync_words += desync(memory, &self.layout, state, sync);
+                self.counters.state_sync_words += desync(instance, &layout, state, sync);
                 // The module charges a whole block before running it, so the remainder can be
                 // negative: the overshoot is one block, the same policy the x64 backend uses.
-                let remaining = read_word(memory, self.layout.budget_addr()).unwrap_or(0) as i32;
+                let remaining = instance.read_word(layout.budget_addr()).unwrap_or(0) as i32;
                 executed = (i64::from(budget) - i64::from(remaining)).max(0) as u64;
                 // A raise comes first: `SVC`/`BKPT` is a terminator, so the block cannot also have
                 // left through a side exit, and the marker is the more specific answer.
-                if let Some((breakpoint, imm)) = self.layout.read_exception(memory) {
-                    self.layout.clear_exception(memory);
+                if let Some((breakpoint, imm)) = layout.read_exception(instance) {
+                    layout.clear_exception(instance);
                     state.set_pc(returned_pc);
                     state.materialize_lazy_flags();
                     self.counters.raised += 1;
@@ -654,7 +682,7 @@ impl WasmBackend {
                     };
                     WasmStop::Raised(kind)
                 } else {
-                    match self.layout.read_side_exit(memory) {
+                    match layout.read_side_exit(instance) {
                         Some(exit) => {
                             // The PC in the record is authoritative: the module spills it with the
                             // register file, so the two always describe the same instruction.
@@ -706,15 +734,14 @@ fn successors(block: &BasicBlock) -> Vec<u32> {
     out
 }
 
-/// Writes the guest state the module reads at entry: the register file, `CPSR`, `SPSR`, the budget
-/// and the entry PC, and clears the fault and side-exit words.
-/// Writes the guest state the module reads at entry: the registers it loads, `CPSR`, the budget and
-/// the entry PC, and clears the fault, side-exit and exception words.
+/// Writes the guest state the module reads at entry: the registers it loads, `CPSR`, `SPSR` when
+/// the region addresses it, the budget and the entry PC, and clears the fault, side-exit and
+/// exception words.
 ///
 /// Returns how many words it touched, so a host can watch the per-call cost of a region rather than
 /// only its execution.
-fn sync_in(
-    memory: &mut [u8],
+fn sync_in<M: MemoryWords + ?Sized>(
+    memory: &mut M,
     layout: &WasmLayout,
     state: &ArmState,
     budget: u32,
@@ -725,16 +752,16 @@ fn sync_in(
         if sync.reads & (1 << index) == 0 {
             continue;
         }
-        if write_word(memory, layout.r_addr(index), state.r[index as usize]) {
+        if memory.write_word(layout.r_addr(index), state.r[index as usize]) {
             words += 1;
         }
     }
-    if write_word(memory, layout.cpsr_addr(), state.cpsr.bits()) {
+    if memory.write_word(layout.cpsr_addr(), state.cpsr.bits()) {
         words += 1;
     }
     // `SPSR` is not carried in a local — `MRS`/`MSR` read and write the state area's copy — so the
     // host has to seed it or a `MSR SPSR_*` would merge into whatever the previous call left.
-    if sync.spsr && write_word(memory, layout.spsr_addr(), state.spsr.bits()) {
+    if sync.spsr && memory.write_word(layout.spsr_addr(), state.spsr.bits()) {
         words += 1;
     }
     for (addr, value) in [
@@ -744,7 +771,7 @@ fn sync_in(
         (layout.count_slot_addr(), budget),
         (layout.fault_addr(), 0),
     ] {
-        if write_word(memory, addr, value) {
+        if memory.write_word(addr, value) {
             words += 1;
         }
     }
@@ -762,47 +789,33 @@ fn sync_in(
 /// untouched ones still hold the values `sync_in` put there, so reading them back would be a no-op
 /// at best — and when the region never loaded one, the spilled value is a wasm local's zero, which
 /// the guest state must not adopt.
-fn desync(memory: &[u8], layout: &WasmLayout, state: &mut ArmState, sync: StateSync) -> usize {
+fn desync<M: MemoryWords + ?Sized>(
+    memory: &mut M,
+    layout: &WasmLayout,
+    state: &mut ArmState,
+    sync: StateSync,
+) -> usize {
     let mut words = 0;
     for index in 0..16 {
         if sync.writes & (1 << index) == 0 {
             continue;
         }
-        if let Some(value) = read_word(memory, layout.r_addr(index)) {
+        if let Some(value) = memory.read_word(layout.r_addr(index)) {
             state.r[index as usize] = value;
             words += 1;
         }
     }
-    if let Some(cpsr) = read_word(memory, layout.cpsr_addr()) {
+    if let Some(cpsr) = memory.read_word(layout.cpsr_addr()) {
         state.cpsr = crate::state::Cpsr::from_bits(cpsr);
         words += 1;
     }
     if sync.spsr
-        && let Some(spsr) = read_word(memory, layout.spsr_addr())
+        && let Some(spsr) = memory.read_word(layout.spsr_addr())
     {
         state.spsr = crate::state::Cpsr::from_bits(spsr);
         words += 1;
     }
     words
-}
-
-fn read_word(memory: &[u8], addr: u32) -> Option<u32> {
-    let start = addr as usize;
-    let bytes = memory.get(start..start + 4)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-/// Writes one word of the state area. `false` when the address is outside the linear memory, which
-/// only happens if a host handed the module a smaller memory than the layout planned for.
-fn write_word(memory: &mut [u8], addr: u32, value: u32) -> bool {
-    let start = addr as usize;
-    match memory.get_mut(start..start + 4) {
-        Some(slot) => {
-            slot.copy_from_slice(&value.to_le_bytes());
-            true
-        }
-        None => false,
-    }
 }
 
 /// FNV-1a over the emitted bytes: the module cache key.

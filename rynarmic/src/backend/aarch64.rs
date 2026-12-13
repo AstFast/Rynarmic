@@ -457,6 +457,11 @@ const FASTMEM_COLD_OUTL: bool = true;
 /// access on the cached registers themselves: `cmp w10, #0x3ffc` / `b.hi miss` / `ldr w9, [x28, x10]`.
 /// `false` restores the copies and is the A/B control.
 const MEM_HOME: bool = true;
+/// A compile-time constant address covered by window 0 was loaded into `T17` and then used as a
+/// register offset. `true` folds the offset into the access itself (`ldr w0, [x28, #0x1040]`) when
+/// it is aligned and fits scaled `imm12`; the `mov` disappears and the address arithmetic is free.
+/// Off is the A/B control and keeps the `load_const32` + register form for every constant access.
+const MEM_SCALED_IMM12: bool = true;
 /// A window limit like `0x3FFC` (`len - 4`) is *not* encodable as `cmp #imm12` — only multiples of
 /// 4096 above 4095 are — so every inlined access used to pay `movz w16, #0x3FFC` + `cmp`. `true`
 /// hoists it into `w12` once per block and compares against the register; the ~3 words it costs
@@ -2239,21 +2244,33 @@ fn compile_body<M: Memory>(
                         if let (Address::Absolute(addr), Some(window)) = (address, funcs.windows[0])
                             && let Some(offset) = absolute_offset(window, addr, size)
                         {
-                            load_const32(&mut ops, T17, offset);
-                            match (size, signed) {
-                                (MemSize::U8, true) => {
-                                    dynasm!(ops ; .arch aarch64 ; ldrsb W(T0), [x28, X(T17)])
+                            // The offset is a compile-time number here, so when it is aligned and
+                            // fits `imm12` the `mov` that carried it into `T17` is not needed at
+                            // all: the access takes it directly (`ldr w0, [x28, #0x1040]`).
+                            let direct = if MEM_SCALED_IMM12 {
+                                enc_ldst_imm(size, signed, false, WINDOW, offset, T0)
+                            } else {
+                                None
+                            };
+                            if let Some(word) = direct {
+                                dynasm!(ops ; .arch aarch64 ; .u32 word);
+                            } else {
+                                load_const32(&mut ops, T17, offset);
+                                match (size, signed) {
+                                    (MemSize::U8, true) => {
+                                        dynasm!(ops ; .arch aarch64 ; ldrsb W(T0), [x28, X(T17)])
+                                    }
+                                    (MemSize::U16, true) => {
+                                        dynasm!(ops ; .arch aarch64 ; ldrsh W(T0), [x28, X(T17)])
+                                    }
+                                    (MemSize::U8, false) => {
+                                        dynasm!(ops ; .arch aarch64 ; ldrb W(T0), [x28, X(T17)])
+                                    }
+                                    (MemSize::U16, false) => {
+                                        dynasm!(ops ; .arch aarch64 ; ldrh W(T0), [x28, X(T17)])
+                                    }
+                                    _ => dynasm!(ops ; .arch aarch64 ; ldr W(T0), [x28, X(T17)]),
                                 }
-                                (MemSize::U16, true) => {
-                                    dynasm!(ops ; .arch aarch64 ; ldrsh W(T0), [x28, X(T17)])
-                                }
-                                (MemSize::U8, false) => {
-                                    dynasm!(ops ; .arch aarch64 ; ldrb W(T0), [x28, X(T17)])
-                                }
-                                (MemSize::U16, false) => {
-                                    dynasm!(ops ; .arch aarch64 ; ldrh W(T0), [x28, X(T17)])
-                                }
-                                _ => dynasm!(ops ; .arch aarch64 ; ldr W(T0), [x28, X(T17)]),
                             }
                             st_reg(&mut ops, dst, T0);
                         } else if let Some(addr) = plain_base_reg(address, writeback) {
@@ -2293,16 +2310,25 @@ fn compile_body<M: Memory>(
                             && let Some(offset) = absolute_offset(window, addr, size)
                         {
                             ld_reg(&mut ops, T2, src);
-                            load_const32(&mut ops, T17, offset);
-                            match size {
-                                MemSize::U8 => {
-                                    dynasm!(ops ; .arch aarch64 ; strb W(T2), [x28, X(T17)])
-                                }
-                                MemSize::U16 => {
-                                    dynasm!(ops ; .arch aarch64 ; strh W(T2), [x28, X(T17)])
-                                }
-                                MemSize::U32 => {
-                                    dynasm!(ops ; .arch aarch64 ; str W(T2), [x28, X(T17)])
+                            let direct = if MEM_SCALED_IMM12 {
+                                enc_ldst_imm(size, false, true, WINDOW, offset, T2)
+                            } else {
+                                None
+                            };
+                            if let Some(word) = direct {
+                                dynasm!(ops ; .arch aarch64 ; .u32 word);
+                            } else {
+                                load_const32(&mut ops, T17, offset);
+                                match size {
+                                    MemSize::U8 => {
+                                        dynasm!(ops ; .arch aarch64 ; strb W(T2), [x28, X(T17)])
+                                    }
+                                    MemSize::U16 => {
+                                        dynasm!(ops ; .arch aarch64 ; strh W(T2), [x28, X(T17)])
+                                    }
+                                    MemSize::U32 => {
+                                        dynasm!(ops ; .arch aarch64 ; str W(T2), [x28, X(T17)])
+                                    }
                                 }
                             }
                         } else if let Some(addr) = plain_base_reg(address, writeback) {
@@ -3004,6 +3030,56 @@ fn absolute_offset(window: FastWindow, addr: u32, size: MemSize) -> Option<u32> 
     (offset.checked_add(window_bytes(size))? <= window.len && offset <= u32::MAX as usize)
         .then(|| offset as u32)
 }
+
+/// Encodes a load/store with an unsigned scaled offset: `size 111 V=0 001 opc imm12 Rn Rt`.
+///
+/// `opc` is `00` for a store, `01` for a zero-extending load and `10` for a 32-bit sign-extending
+/// load, which is the whole reason this is written out by hand: the four extension shapes of one
+/// size otherwise need four different dynasm mnemonics, and the offset comes from the window at
+/// compile time. `None` when the offset is unaligned for the access width or does not fit `imm12`
+/// (`4095 × width` bytes); the caller then falls back to `load_const32` + the register form.
+fn enc_ldst_imm(
+    size: MemSize,
+    signed: bool,
+    store: bool,
+    base: u8,
+    offset: u32,
+    rt: u8,
+) -> Option<u32> {
+    if signed && !store && size == MemSize::U32 {
+        return None;
+    }
+    let scale = u32::try_from(window_bytes(size)).ok()?;
+    if offset % scale != 0 {
+        return None;
+    }
+    let imm12 = offset / scale;
+    if imm12 >= 4096 {
+        return None;
+    }
+    let size_bits = match size {
+        MemSize::U8 => 0u32,
+        MemSize::U16 => 1,
+        MemSize::U32 => 2,
+    };
+    let opc = if store {
+        0
+    } else if signed {
+        2
+    } else {
+        1
+    };
+    Some(
+        (size_bits << 30)
+            | (0b111 << 27)
+            | (0b001 << 24)
+            | (opc << 22)
+            | (imm12 << 10)
+            | (u32::from(base) << 5)
+            | u32::from(rt),
+    )
+}
+
 /// The host register holding window `index`'s base: windows 0 and 1 are pinned in [`WINDOW`] and
 /// [`WINDOW1`], the rest are materialised into `T16` at the hit site.
 fn window_base(ops: &mut Asm, index: usize, ptr: *mut u8) -> u8 {

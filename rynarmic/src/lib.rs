@@ -4,9 +4,13 @@
 //! merryhime); see the repository README and LICENSE-DYNARMIC.txt for the full
 //! attribution and licence text. An AI agent rewrote the Dynarmic C++ sources into
 //! Rust; human contribution was limited to testing. The
-//! `decoder -> ir -> executor/backend` layering follows Dynarmic's. Two execution
-//! paths exist today, an interpreter and x64 (through dynasm-rs), and both share
-//! one IR and one block cache.
+//! `decoder -> ir -> executor/backend` layering follows Dynarmic's.
+//!
+//! One IR and one block cache are shared by the interpreter (`executor`) and three
+//! host backends: x86-64 through dynasm-rs (`backend::x64`, the primary one),
+//! AArch64 (`backend::aarch64`, built only when the host is AArch64), and WebAssembly
+//! (`backend::wasm`, behind the `wasm-backend` feature). The backends are exported as
+//! a C ABI by the sibling `rynarmic-capi` crate, and for Android by `rynarmic-jni`.
 
 pub mod backend;
 pub mod block;
