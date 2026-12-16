@@ -51,7 +51,7 @@ pub use layout::{
     LayoutError, PAGE_SIZE, STATUS_SIDE_EXIT, SideExit, WasmLayout, WasmWindow, WindowSpec,
     exit_info,
 };
-pub use region::{WasmBackend, WasmCounters, WasmRun, WasmStop};
+pub use region::{CompilePolicy, WasmBackend, WasmCounters, WasmRun, WasmStop};
 pub use runtime::{CompileTicket, Compiled, WasmInstance, WasmRuntime, WasmRuntimeError};
 
 /// Guest RAM occupies `[0, RAM_SIZE)`; the state area starts right after it.
@@ -598,6 +598,7 @@ fn emit_block_body(
         written,
         returned: false,
         nesting: base,
+        raise_exit: None,
         loop_pc: if fuse_loop {
             Some(block.start_pc)
         } else {
@@ -1330,29 +1331,11 @@ pub fn compile_batch_inline_with_layout(
     Ok(module.finish())
 }
 
-/// How far a block's PC is shifted to get its dispatcher slot: 2 when every block start is a
-/// multiple of four bytes from the base (ARM, and 4-aligned Thumb), otherwise 1 (Thumb code that
-/// steps by two).
-///
-/// Shared with [`region::WasmBackend`], which has to agree: it decides how many blocks make the
-/// region *dense* in the same slot space, and a disagreement would truncate a region that the
-/// dispatcher could express, or build one with a hole in the table.
-pub(crate) fn slot_shift(blocks: &[BasicBlock], base_pc: u32) -> u32 {
-    if blocks
-        .iter()
-        .all(|b| b.start_pc.wrapping_sub(base_pc) % 4 == 0)
-    {
-        2
-    } else {
-        1
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_inline_dispatch(
     f: &mut Function,
     blocks: &[BasicBlock],
-    base_pc: u32,
+    _base_pc: u32,
     options: BatchOptions,
     layout: &WasmLayout,
     call_return_plans: &[Option<CallReturnPlan>],
@@ -1361,16 +1344,11 @@ fn emit_inline_dispatch(
     simd_pending_local: Option<u32>,
     select_cond_local: Option<u32>,
 ) -> Result<Vec<BranchHint>, Unsupported> {
-    // Slot = (pc - base_pc) >> shift. Four-byte steps for ARM, two for Thumb: taking the shift
-    // from the block starts keeps every existing 4-aligned batch byte-identical while letting a
-    // halfword-stepped Thumb region use the same dispatcher.
-    let shift = slot_shift(blocks, base_pc);
-    let table_len = blocks
-        .iter()
-        .map(|b| (b.start_pc.wrapping_sub(base_pc) >> shift) as usize)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    // A *compact* dispatcher: every dispatcher block is one real block of the region, selected
+    // by comparing RET against the sorted block starts. Unlike a `br_table` indexed by bytes of
+    // guest address space, gaps between block starts cost nothing, so a region can span a whole
+    // function without emitting one arm per missing 4-byte slot.
+    let block_count = blocks.len();
     f.instruction(&Instruction::Block(BlockType::Empty)); // EXIT
     f.instruction(&Instruction::Loop(BlockType::Empty)); // LOOP
     f.instruction(&Instruction::LocalGet(BUD));
@@ -1378,46 +1356,29 @@ fn emit_inline_dispatch(
     f.instruction(&Instruction::I32LeS);
     f.instruction(&Instruction::BrIf(1));
 
-    let arms = table_len + 1;
+    // One arm per block plus the default arm (innermost) that leaves the module with RET unchanged.
+    let arms = block_count + 1;
     for _ in 0..arms {
         f.instruction(&Instruction::Block(BlockType::Empty));
     }
-    f.instruction(&Instruction::LocalGet(RET));
-    f.instruction(&Instruction::I32Const(base_pc as i32));
-    f.instruction(&Instruction::I32Sub);
-    f.instruction(&Instruction::I32Const(shift as i32));
-    f.instruction(&Instruction::I32ShrU);
-    let mut depths: Vec<u32> = (0..table_len).map(|s| (arms - 1 - s) as u32).collect();
-    depths.push(0);
-    f.instruction(&Instruction::BrTable(depths.into(), 0));
+    for (i, block) in blocks.iter().enumerate() {
+        // Depth to arm block `i`: the innermost arm is the default, block 0 is outermost.
+        f.instruction(&Instruction::LocalGet(RET));
+        f.instruction(&Instruction::I32Const(block.start_pc as i32));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::BrIf((block_count - i) as u32));
+    }
 
     f.instruction(&Instruction::End);
     if options.slice_instructions.is_some() {
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::LocalSet(SLICE_CONT));
     }
-    f.instruction(&Instruction::Br(table_len as u32 + 1));
-
-    let mut targets: Vec<Option<usize>> = Vec::new();
-    for slot in 0..table_len {
-        targets.push(
-            blocks
-                .iter()
-                .position(|b| (b.start_pc.wrapping_sub(base_pc) >> shift) as usize == slot),
-        );
-    }
+    f.instruction(&Instruction::Br(arms as u32));
 
     let mut branch_hints = Vec::new();
-    for slot in (0..table_len).rev() {
+    for i in (0..block_count).rev() {
         f.instruction(&Instruction::End);
-        let Some(i) = targets[slot] else {
-            if options.slice_instructions.is_some() {
-                f.instruction(&Instruction::I32Const(0));
-                f.instruction(&Instruction::LocalSet(SLICE_CONT));
-            }
-            f.instruction(&Instruction::Br(slot as u32 + 1));
-            continue;
-        };
         let block = &blocks[i];
         f.instruction(&Instruction::Block(BlockType::Empty));
         f.instruction(&Instruction::Block(BlockType::Empty));
@@ -1470,6 +1431,10 @@ fn emit_inline_dispatch(
             written,
             returned: false,
             nesting,
+            // From the body, the dispatcher's EXIT label sits past this block's two wrapper
+            // scopes, the LOOP, and one arm block per lower slot; `nesting` already counts any
+            // guard/branch `if`s emitted inside the body.
+            raise_exit: Some(i as u32 + 3),
             loop_pc: if fuse || cross.is_some() {
                 Some(block.start_pc)
             } else {
@@ -1556,7 +1521,7 @@ fn emit_inline_dispatch(
             f.instruction(&Instruction::End);
         }
         f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Br(slot as u32 + 1));
+        f.instruction(&Instruction::Br(i as u32 + 1));
         f.instruction(&Instruction::End);
         // Shared side-exit handler for every guarded access in this block. `cross` loops used to
         // carry the PC in `PA`; the guard site now parks the exact instruction address in `XP`, so
@@ -1567,7 +1532,7 @@ fn emit_inline_dispatch(
         st.spill_all(f);
         f.instruction(&Instruction::LocalGet(XP));
         f.instruction(&Instruction::LocalSet(RET));
-        f.instruction(&Instruction::Br(slot as u32 + 1));
+        f.instruction(&Instruction::Br(i as u32 + 1));
     }
     f.instruction(&Instruction::End);
     f.instruction(&Instruction::End);
@@ -2272,6 +2237,13 @@ struct Emitter {
     /// How many `if`/`block` scopes enclose the current instruction; a `br` to
     /// the function-level exit block uses exactly this as its depth.
     nesting: u32,
+    /// For a block inside a region dispatcher: the `br` depth, relative to the body's own
+    /// `nesting`, that leaves the whole module (the dispatcher's EXIT label) instead of branching
+    /// back into the dispatch loop. A raise must use it: branching back with `RET` at the raising
+    /// PC would re-enter the same block and raise again until the slice budget is gone whenever
+    /// that PC is a compiled block start. `None` outside a dispatcher (a single-block module)
+    /// where the existing block exit already reaches the epilogue.
+    raise_exit: Option<u32>,
     /// Keep flag writes in `PA`/`PB`/`PRES` instead of merging them into the CPSR at the writing
     /// instruction. Direct CPSR consumers and conditional flag writes disqualify the block; a
     /// flag-neutral `Cond` region may read the tuple without changing it — see [`can_defer_flags`].
@@ -2677,7 +2649,19 @@ impl Emitter {
         f.instruction(&Instruction::I32Const(self.layout.exception_addr() as i32));
         f.instruction(&Instruction::I32Const(marker as i32));
         f.instruction(&Instruction::I32Store(memarg(2)));
-        self.branch_to(f, pc);
+        if let Some(extra) = self.raise_exit {
+            // Leave the module straight away. Falling back into the dispatcher with `RET = pc`
+            // would re-enter this very block when the raising instruction is a compiled block
+            // start (an import thunk is exactly that) and raise over and over until the budget
+            // runs out, reporting a whole slice as executed for one instruction.
+            self.materialize_simd(f);
+            self.materialize(f, F_ALL);
+            f.instruction(&Instruction::I32Const(pc as i32));
+            f.instruction(&Instruction::LocalSet(RET));
+            f.instruction(&Instruction::Br(self.nesting + extra));
+        } else {
+            self.branch_to(f, pc);
+        }
         self.returned = true;
     }
 
@@ -3329,27 +3313,40 @@ impl Emitter {
         pc: u32,
     ) -> Result<(), Unsupported> {
         // `[base]` alone is the common case: the offset folds into the load.
-        let extra = emit_address(f, address, pre_index, writeback)?;
-        if check_bounds {
-            match address {
-                // A PC-relative literal is folded into an absolute address at translation time, so
-                // whether it is serviceable is a compile-time question. Inside a window it needs no
-                // run-time guard at all — the address is a constant, so there is nothing to test.
-                // Outside every window the access is a side exit *at this instruction*, not a
-                // refusal: the host has to serve that address anyway (MMIO, an unmapped page, a
-                // watchpoint), and refusing would cost the block every *other* instruction in it.
-                Address::Absolute(addr) => {
-                    if self
-                        .layout
-                        .window_covering(addr, size.bytes(), false)
-                        .is_none()
-                    {
-                        // `T0` already holds the constant and `extra` is zero for an absolute
-                        // address, so the record carries the address the access would have touched.
-                        self.side_exit_unconditional(f, size, extra, false, pc);
+        //
+        // An absolute address (a PC-relative literal folded at translation time) inside a window
+        // needs no run-time guard, but it still has to be rebased from guest address to linear
+        // memory offset: on a shared-memory host a window's host_offset is a page pointer, not
+        // its guest_base, so using the guest address directly read whatever lived at that numeric
+        // offset in linear memory. Outside every window it is a side exit *at this instruction*,
+        // not a refusal: the host has to serve that address anyway (MMIO, an unmapped page, a
+        // watchpoint), and refusing would cost the block every *other* instruction in it.
+        let extra = match address {
+            Address::Absolute(addr) if check_bounds => {
+                let width = size.bytes();
+                match self.layout.window_covering(addr, width, false) {
+                    Some(window) => {
+                        let linear = window
+                            .host_offset
+                            .wrapping_add(addr.wrapping_sub(window.guest_base));
+                        f.instruction(&Instruction::I32Const(linear as i32));
+                        f.instruction(&Instruction::LocalSet(T0));
+                        0
+                    }
+                    None => {
+                        // `T0` holds the guest address the side-exit record reports.
+                        f.instruction(&Instruction::I32Const(addr as i32));
+                        f.instruction(&Instruction::LocalSet(T0));
+                        self.side_exit_unconditional(f, size, 0, false, pc);
                         return Ok(());
                     }
                 }
+            }
+            _ => emit_address(f, address, pre_index, writeback)?,
+        };
+        if check_bounds {
+            match address {
+                Address::Absolute(_) => {}
                 Address::Register { .. } => self.guard_access(f, size, extra, false, pc)?,
             }
         }
@@ -3394,23 +3391,35 @@ impl Emitter {
         check_bounds: bool,
         pc: u32,
     ) -> Result<(), Unsupported> {
-        let extra = emit_address(f, address, pre_index, writeback)?;
-        if check_bounds {
-            match address {
-                // A store needs a *writable* window. Inside one it is inlined unguarded like a
-                // load; outside every writable window it is a side exit, because the host has to
-                // see the write (a watchpoint, an MMIO register) and the interpreter would perform
-                // it behind the host's back.
-                Address::Absolute(addr) => {
-                    if self
-                        .layout
-                        .window_covering(addr, size.bytes(), true)
-                        .is_none()
-                    {
-                        self.side_exit_unconditional(f, size, extra, true, pc);
+        // As in `emit_load`: an absolute address inside a window is unguarded but must still be
+        // rebased onto the window's host offset; a store needs a *writable* window, and outside
+        // every writable window it is a side exit because the host has to see the write (a
+        // watchpoint, an MMIO register) and the interpreter would perform it behind its back.
+        let extra = match address {
+            Address::Absolute(addr) if check_bounds => {
+                let width = size.bytes();
+                match self.layout.window_covering(addr, width, true) {
+                    Some(window) => {
+                        let linear = window
+                            .host_offset
+                            .wrapping_add(addr.wrapping_sub(window.guest_base));
+                        f.instruction(&Instruction::I32Const(linear as i32));
+                        f.instruction(&Instruction::LocalSet(T0));
+                        0
+                    }
+                    None => {
+                        f.instruction(&Instruction::I32Const(addr as i32));
+                        f.instruction(&Instruction::LocalSet(T0));
+                        self.side_exit_unconditional(f, size, 0, true, pc);
                         return Ok(());
                     }
                 }
+            }
+            _ => emit_address(f, address, pre_index, writeback)?,
+        };
+        if check_bounds {
+            match address {
+                Address::Absolute(_) => {}
                 Address::Register { .. } => self.guard_access(f, size, extra, true, pc)?,
             }
         }
@@ -3502,19 +3511,26 @@ impl Emitter {
         pc: u32,
     ) -> Result<(), Unsupported> {
         Self::emit_multiple_start(f, base, regs, add, pre_index);
+        // `guard_access` rebases `T0` from the guest address onto the matched window's host
+        // offset, so the guest cursor has to live somewhere else across the loop; keeping it in
+        // `T0` and adding 4 to the rebased value only worked for identity-mapped windows.
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::LocalSet(T7));
         for index in 0..16u8 {
             if regs & (1 << index) == 0 {
                 continue;
             }
             // One guard per element: a side exit on the fourth word leaves the first three registers
             // written and the base untouched, which is exactly the interpreter's partial effect.
+            f.instruction(&Instruction::LocalGet(T7));
+            f.instruction(&Instruction::LocalSet(T0));
             self.guard_access(f, MemSize::U32, 0, false, pc)?;
             f.instruction(&Instruction::LocalGet(T0));
             Self::emit_load_mem(f, index, MemSize::U32, false, 0);
-            f.instruction(&Instruction::LocalGet(T0));
+            f.instruction(&Instruction::LocalGet(T7));
             f.instruction(&Instruction::I32Const(4));
             f.instruction(&Instruction::I32Add);
-            f.instruction(&Instruction::LocalSet(T0));
+            f.instruction(&Instruction::LocalSet(T7));
         }
         Self::emit_multiple_writeback(f, base, regs, add, writeback);
         Ok(())
@@ -3532,18 +3548,22 @@ impl Emitter {
         pc: u32,
     ) -> Result<(), Unsupported> {
         Self::emit_multiple_start(f, base, regs, add, pre_index);
+        f.instruction(&Instruction::LocalGet(T0));
+        f.instruction(&Instruction::LocalSet(T7));
         for index in 0..16u8 {
             if regs & (1 << index) == 0 {
                 continue;
             }
+            f.instruction(&Instruction::LocalGet(T7));
+            f.instruction(&Instruction::LocalSet(T0));
             self.guard_access(f, MemSize::U32, 0, true, pc)?;
             f.instruction(&Instruction::LocalGet(T0));
             f.instruction(&Instruction::LocalGet(u32::from(index)));
             Self::emit_store_mem(f, MemSize::U32, 0);
-            f.instruction(&Instruction::LocalGet(T0));
+            f.instruction(&Instruction::LocalGet(T7));
             f.instruction(&Instruction::I32Const(4));
             f.instruction(&Instruction::I32Add);
-            f.instruction(&Instruction::LocalSet(T0));
+            f.instruction(&Instruction::LocalSet(T7));
         }
         Self::emit_multiple_writeback(f, base, regs, add, writeback);
         Ok(())
@@ -3700,10 +3720,12 @@ impl Emitter {
     ) {
         self.materialize_simd(f);
         self.materialize(f, F_ALL);
-        self.nesting += 1;
+        // No `if` wraps this exit, so the branch depth is the body's own `nesting` plus the two
+        // wrapper scopes to the shared handler. (Adding one here as the guarded path does puts
+        // the branch inside the enclosing arm block instead: in a multi-block region that can
+        // land on the next block and execute past an access that had already side-exited.)
         self.side_exit_record(f, size, extra, write, pc);
         f.instruction(&Instruction::Br(self.nesting + 1));
-        self.nesting -= 1;
     }
 
     fn side_exit_record(&self, f: &mut Function, size: MemSize, extra: u32, write: bool, pc: u32) {

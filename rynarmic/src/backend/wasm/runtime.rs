@@ -170,6 +170,27 @@ pub trait WasmRuntime {
         let _ = ticket;
     }
 
+    /// Whether [`Self::instantiate`] may be called on the caller's thread.
+    ///
+    /// `true` — the default — means a synchronous compile is always available: when the queue of
+    /// background tickets is full, the backend builds the region on the spot and the call runs
+    /// compiled code immediately. That is the right trade for a native engine, where the compile
+    /// costs microseconds against the interpreter's per-block overhead.
+    ///
+    /// `false` is for a host whose engine only compiles off-thread — a browser's
+    /// `WebAssembly.Module` promise, for instance, where the synchronous form blocks the thread
+    /// that produces frames. The backend then **never** calls [`Self::instantiate`] for a new
+    /// region: when the ticket queue has no room it keeps interpreting that entry, counts a stall
+    /// in [`WasmCounters::regions_stalled`](crate::backend::wasm::WasmCounters::regions_stalled),
+    /// and retries once a ticket lands. Stalls therefore mean "the queue never drained", not "the
+    /// entry is unusable": nothing is remembered as refused.
+    ///
+    /// A host that answers `false` has to implement [`Self::begin_instantiate`] to return `Some`,
+    /// otherwise no region is ever compiled and the guest runs interpreted throughout.
+    fn sync_instantiate_allowed(&self) -> bool {
+        true
+    }
+
     /// Whether every instance this runtime makes shares one live linear memory with the guest.
     ///
     /// `false` — the default — is the copy model: each instance owns a memory, the host seeds it

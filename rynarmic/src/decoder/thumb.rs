@@ -291,9 +291,9 @@ fn hi_reg_group(raw: u32, pc: u32, ops: &mut Vec<IrOp>) -> Result<(), DecodeErro
     //
     // The value is `instr + 4` **without** clearing bit 1. That is not the alignment `LDR Rd,[pc,#…]`
     // and `ADD Rd,PC,#imm` use — those both word-align their PC base and have their own arms — and
-    // it is not academic: code that folds a PC-relative literal into a pointer just below the
-    // module base needs the unaligned value to wrap to `module_base - 4`. Reading r15 raw instead
-    // yields an address four bytes higher and faults on the following access.
+    // it is not academic: code that folds a PC-relative literal into a table base just below it
+    // relies on the unaligned value wrapping to the intended entry. Reading r15 raw instead yields
+    // an address four bytes higher and faults on the following access.
     let rs_value = if rs == 15 {
         Value::Imm(pc.wrapping_add(4))
     } else {
@@ -347,10 +347,9 @@ fn hi_reg_group(raw: u32, pc: u32, ops: &mut Vec<IrOp>) -> Result<(), DecodeErro
     }
 
     // `add pc, rs` and `mov pc, rs` are branches, not arithmetic with a register for a destination:
-    // the write *is* the jump. Leaving it as a plain write to r15 left the block's control flow
-    // alone, so the driver fell through to the next instruction -- in a real guest that
-    // turned every `add pc, r3` jump-table dispatch into "run the instruction after the table",
-    // which skipped a whole initialisation path and faulted 600 000 instructions later at address 0.
+    // the write *is* the jump. Leaving it as a plain write to r15 leaves the block's control flow
+    // alone, so the driver falls through to the next instruction — turning every `add pc, r3`
+    // jump-table dispatch into "run the instruction after the table" and skipping the intended case.
     //
     // `Jump`, not `JumpExchange`: in Thumb these two do not switch instruction sets (that is BX/BLX,
     // op 3 above), so bit 0 of the target is not a state selector here.

@@ -219,6 +219,13 @@ pub struct Cpu<M: Memory> {
     /// interpreter exactly as before.
     #[cfg(feature = "wasm-backend")]
     wasm: Option<WasmBackend>,
+    /// Whether [`Cpu::run_wasm`] hands blocks without a compiled region back as
+    /// [`WasmStop::Fallback`] instead of interpreting them here.
+    ///
+    /// Off by default so every existing host keeps the in-crate interpreter; a host with a faster
+    /// interpreter of its own turns it on via [`Cpu::set_wasm_handback`].
+    #[cfg(feature = "wasm-backend")]
+    wasm_handback: bool,
 }
 
 /// One link site waiting to be backpatched.
@@ -977,6 +984,8 @@ impl<M: Memory> Cpu<M> {
             blocks: Vec::new(),
             #[cfg(feature = "wasm-backend")]
             wasm: None,
+            #[cfg(feature = "wasm-backend")]
+            wasm_handback: false,
         }
     }
 
@@ -1287,6 +1296,42 @@ impl<M: Memory> Cpu<M> {
         self.wasm = backend;
     }
 
+    /// Whether a block without a compiled region is handed back to the caller instead of being
+    /// interpreted by this crate ([`WasmStop::Fallback`]).
+    ///
+    /// Off by default. A host that turns this on serves the returned block with its own
+    /// interpreter and re-enters [`Cpu::run_wasm`] when the PC reaches an entry listed by
+    /// [`Cpu::wasm_region_entries`]; see [`Cpu::set_wasm_handback`].
+    #[cfg(feature = "wasm-backend")]
+    pub fn set_wasm_handback(&mut self, enabled: bool) {
+        self.wasm_handback = enabled;
+    }
+
+    /// Entrance addresses `(pc, thumb)` of the cached compiled regions, if the WebAssembly backend
+    /// is installed.
+    ///
+    /// A handback host polls this after [`WasmStop::Fallback`] and lets its own interpreter run
+    /// until the PC reaches one of them, where the next [`Cpu::run_wasm`] call can enter compiled
+    /// code again.
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_region_entries(&self) -> Vec<(u32, bool)> {
+        self.wasm
+            .as_ref()
+            .map(WasmBackend::region_entries)
+            .unwrap_or_default()
+    }
+
+    /// Version of the cached-region entry set; changes when a region is installed, evicted,
+    /// retired or invalidated. A handback host caches [`Cpu::wasm_region_entries`] against this so
+    /// it can poll every sample without rebuilding its lookup table each time.
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_region_version(&self) -> u64 {
+        self.wasm
+            .as_ref()
+            .map(WasmBackend::region_version)
+            .unwrap_or(0)
+    }
+
     /// The installed backend, if any.
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_backend(&self) -> Option<&WasmBackend> {
@@ -1407,6 +1452,31 @@ impl<M: Memory> Cpu<M> {
     ///   builds at most that many regions per slice, here or inside `run_wasm`.
     #[cfg(feature = "wasm-backend")]
     pub fn run_wasm(&mut self, max_instructions: u64) -> WasmExecution {
+        self.run_wasm_inner(max_instructions, true)
+    }
+
+    /// Polls finished background compilations once, for a host that calls
+    /// [`Cpu::run_wasm_unpolled`] in a tight sampling loop and only wants the host-runtime poll
+    /// at slice boundaries rather than on every sample.
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_poll_pending(&mut self) {
+        if let Some(mut backend) = self.wasm.take() {
+            backend.poll_pending();
+            self.wasm = Some(backend);
+        }
+    }
+
+    /// [`Cpu::run_wasm`] without the entry poll. The caller must have called
+    /// [`Cpu::wasm_poll_pending`] (or [`Cpu::run_wasm`]) at a coarser boundary; a sampled handback
+    /// loop calls this once per sample, where polling the host compiler would cross into the host
+    /// runtime thousands of times per slice.
+    #[cfg(feature = "wasm-backend")]
+    pub fn run_wasm_unpolled(&mut self, max_instructions: u64) -> WasmExecution {
+        self.run_wasm_inner(max_instructions, false)
+    }
+
+    #[cfg(feature = "wasm-backend")]
+    fn run_wasm_inner(&mut self, max_instructions: u64, poll: bool) -> WasmExecution {
         let Some(mut backend) = self.wasm.take() else {
             return WasmExecution {
                 executed: 0,
@@ -1414,6 +1484,9 @@ impl<M: Memory> Cpu<M> {
                 exception: None,
             };
         };
+        if poll {
+            backend.poll_pending();
+        }
         let outcome = self.drive_wasm(&mut backend, max_instructions);
         self.wasm = Some(backend);
         outcome
@@ -1441,15 +1514,30 @@ impl<M: Memory> Cpu<M> {
             // Compilation is metered the way the x64 backend meters it: a region that would have to
             // be built now costs one unit, and an exhausted quota defers it to a later call while
             // the interpreter keeps the guest moving. A cached region costs nothing, so a hot loop
-            // never notices the quota. `None` means no limit, which is the default.
-            let may_compile = !backend.needs_compilation(pc, thumb) || self.take_compile_budget();
-            deferred |= !may_compile;
-            match backend.run(
+            // never notices the quota. `None` means no limit, which is the default. The backend is
+            // handed the quota as a callback so it asks at most once per block: asking in the
+            // driver as well made every deferred block hash its entry twice.
+            let compile_budget = &mut self.compile_budget;
+            let mut denied = false;
+            let outcome = backend.run_with_quota(
                 &mut self.state,
                 &mut self.memory,
                 max_instructions - executed,
-                may_compile,
-            ) {
+                || match *compile_budget {
+                    None => true,
+                    Some(left) if left > 0 => {
+                        *compile_budget = Some(left - 1);
+                        true
+                    }
+                    Some(_) => {
+                        denied = true;
+                        false
+                    }
+                },
+            );
+            deferred |= denied;
+            let ran_region = outcome.is_some();
+            match outcome {
                 Some(run) if run.executed > 0 => {
                     executed += run.executed;
                     ran = Some((pc, thumb));
@@ -1509,6 +1597,17 @@ impl<M: Memory> Cpu<M> {
                 }
                 // A region that made no progress has nothing to say about this PC.
                 _ => {}
+            }
+            if !ran_region && self.wasm_handback {
+                // No compiled region to run at this PC and the host asked to serve fallback
+                // blocks itself: hand the state back now instead of decoding it here. The host
+                // interprets until its own PC reaches an entry from `wasm_region_entries` and
+                // calls again there.
+                return WasmExecution {
+                    executed,
+                    stop: WasmStop::Fallback,
+                    exception: None,
+                };
             }
             // Fill the block cache, then interpret exactly one block. `run_interpreted` needs the
             // cache slot, and it is also the path that a refused block takes from now on.
@@ -2430,18 +2529,18 @@ mod tests {
         assert!(cpu.compiled_block_count() > 0);
     }
 
-    /// Hot blocks from a real workload that evict each other: their addresses are `0x14000` and
-    /// `0x42000` apart, exactly the strides low-bit direct mapping collides on. Under direct mapping
-    /// the two hot blocks evict each other every round and each recompiles, which makes the JIT
-    /// slower than the interpreter. The index has to take the high bits into account.
+    /// Hot blocks that collide under a low-bit-only direct map: each pair shares the low address
+    /// bits and differs by a large stride, so a direct map of the low bits would make the two
+    /// blocks evict each other every round and recompile each time. The index has to take the
+    /// high bits into account.
     #[test]
     fn cache_index_does_not_alias_power_of_two_strided_blocks() {
         for (a, b) in [
-            (0x1003_9388u32, 0x1002_5388u32),
+            (0x1000_0000u32, 0x1001_4000u32),
             (0x1000_5e10, 0x1004_7e10),
             (0x1000_5e2c, 0x1004_7e2c),
-            (0x1003_93ac, 0x1002_53ac),
-            (0x1003_53ac, 0x1001_53ac),
+            (0x1000_93ac, 0x1001_53ac),
+            (0x1002_53ac, 0x1000_53ac),
         ] {
             assert_ne!(
                 cache_index(a, false),

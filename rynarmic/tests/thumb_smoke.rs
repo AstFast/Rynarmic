@@ -237,11 +237,11 @@ fn thumb_armv6_extends_widen() {
 /// `add r0, pc` reads the address of the instruction plus four — and, unlike `ldr r0,[pc,#x]` and
 /// `ADD Rd,PC,#imm`, it does **not** clear bit 1 of that address.
 ///
-/// The difference is not academic. A real guest reaches `module_base - 4` (where the loader
-/// leaves the pointer to the helper table) with `ldr r0,=K` / `add r0,pc` / `ldr r0,[r0,#0x3c]`,
-/// and only the unaligned value wraps there; two bytes on sits a different word. So the fixture
-/// puts a distinct word at each of the three places the three candidate readings would land, and
-/// the assertion names which one it got.
+/// The difference is observable whenever a routine uses the raw address as a table base:
+/// with `ldr r0,=K` / `add r0,pc` / `ldr r0,[r0,#0x3c]`, only the unaligned value wraps to the
+/// intended word, two bytes on sits a different one. The fixture puts a distinct word at each of
+/// the three places the three candidate readings would land, and the assertion names which one
+/// it got.
 #[test]
 fn thumb_add_pc_reads_the_instruction_address_plus_four_unaligned() {
     const TARGET: u32 = 0x0FFC;
@@ -289,8 +289,7 @@ fn thumb_add_pc_reads_the_instruction_address_plus_four_unaligned() {
 /// A jump table built as `add r3, pc` / `adds r3, r3, r0` / `ldrh r3, [r3, r0]` / `lsls r3` /
 /// `add pc, r3` is how a Thumb guest dispatches its cases. Decoding the last one as an ordinary
 /// `ALU` write to r15 left the block's terminator alone, so the driver ran the instruction *after*
-/// the table instead of the case -- in one real workload that skipped a whole initialisation
-/// path and faulted 600 000 instructions later at address 0.
+/// the table instead of the case.
 #[test]
 fn thumb_add_pc_branches_without_exchanging() {
     const CASE: u32 = 0x100E;

@@ -283,10 +283,10 @@ fn translate_arm_instruction_raw<M: Memory>(
     //
     // The block ends here. `BranchConditional` can already decide at run time whether to jump, so
     // in principle translation could carry on and fold the fallthrough into the same block —
-    // **measured, it is not worth it**: over a 342 KiB code segment of a real application (translate
-    // only, never execute) the mean block length rose merely from 8.52 to 10.35 instructions
-    // (+21%), a fall of about 17% in block count, because short blocks are caused by the
-    // **unconditional** terminators (`b`, `bl`, `pop pc`), not by conditional branches. Trading
+    // **measured, it is not worth it**: over a large mixed code segment (translate only, never
+    // execute) the mean block length rose merely from 8.52 to 10.35 instructions (+21%), a fall of
+    // about 17% in block count, because short blocks are caused by the **unconditional**
+    // terminators (`b`, `bl`, `pop pc`), not by conditional branches. Trading
     // that 17% for disturbing the early-exit instruction accounting inside a block (`slot.count`
     // would read high and `run_cached(n)`'s budget would stop being accurate) is a far worse
     // bargain.

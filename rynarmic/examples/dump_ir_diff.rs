@@ -1,4 +1,5 @@
-//! Diagnostic aid: find the first diverging instruction in a failing differential case.
+//! Diagnostic aid: find the first divergence between the block-cached run and single-stepping
+//! on a synthetic mixed ALU/load/branch program.
 //!
 //! Usage: `cargo run --release --example dump_ir_diff`
 #![allow(dead_code, unused_variables, unused_mut, clippy::collapsible_if)]
@@ -40,36 +41,35 @@ fn snapshot(cpu: &Cpu<SimpleMemory>) -> String {
     format!("{} cpsr={:08x}", regs.join(","), cpu.state.cpsr.bits())
 }
 
-fn main() {
-    let program: Vec<u32> = vec![
-        0xE58C5078, 0xE050B007, 0x558480A4, 0xE59670D9, 0xE586104C, 0xE01B5005, 0xE0040990,
-        0xE1B03026, 0xE0129005, 0xE0D26008, 0x1A000023, 0xE1B06040, 0xE1B05025, 0xE5D590E1,
-        0xE3A0A0C3, 0x0A00002C, 0xD58C1013, 0xE0508007, 0xEAFFFFF9, 0xE1B04614, 0xE023400B,
-        0xE59F4019, 0xE5841088, 0xE1B03040, 0x1A000006, 0xE28F0011, 0xE1B09417, 0xE0575009,
-        0xE0507003, 0xE021C005, 0xE284A075, 0x7583C053, 0xE0D8B006, 0xE3A030E6, 0xE0D4800C,
-        0xE1E09007, 0x0AFFFFFF, 0xE1B0204B, 0x45887091, 0xE35000EF, 0xE0060895, 0xE2869052,
-        0xE28C0074, 0xE28A3059, 0x1AFFFFDF, 0x0A000046, 0xE057B002, 0xE023500A, 0xE1B05000,
-        0xE00C9002, 0xE0077001, 0xE0151003, 0xE00CA00B, 0xE005B006, 0xE5DCA038, 0xE0050590,
-        0xE358001F, 0xE0060294, 0xEAFFFFD0, 0xE580108A, 0xE0D5A005, 0xE58490B5, 0xE0B4900A,
-        0xE28F80BA, 0xE1B0B57C, 0xE35600B2, 0xE3A070DF, 0xE0DB700C, 0xE05C100B, 0x31B0B003,
-        0xE027A004, 0xE1B06858, 0xE0DC500B, 0x058A3036, 0xE1B02437, 0x728B304D, 0xE59F5050,
-        0xE5D49031, 0xE1B07535, 0xE0D87008, 0xE02AC009, 0xE02A4009, 0xE59F30F9, 0xE1E03000,
-        0xE59A40D5, 0xE1B0B048, 0xE1B06770, 0xE1B02005, 0xE5932027, 0xE1B04C56, 0xE012C004,
-        0xE1B08134, 0xB5834084, 0xE5D010D2, 0xE0DBB009, 0xE594B0EF, 0xE3A070B4, 0xE0010599,
-        0xC1B06004, 0x8285704E, 0xA2806028, 0xC589300E, 0x658C80B7, 0xE05B1005, 0xE1B0C006,
-        0xE586C0AE, 0xE1B03040, 0xE3A0800F, 0xB58C9031, 0xA581A0EF, 0xE000300C, 0x71B05002,
-        0xE584C0BE, 0x828A0074, 0xE0130005, 0xE0D27004, 0xE3A00027, 0xE5875070, 0xE584A0B6,
-        0xE3560020,
-    ];
+/// A short synthetic loop with ALU, load/store and conditional branches. All bytes are
+/// hand-written for this example; no external binary is embedded.
+fn synthetic_program() -> Vec<u32> {
+    vec![
+        0xE3A0_1008, // mov  r1, #8
+        0xE59B_2000, // ldr  r2, [r11]
+        0xE092_2001, // adds r2, r2, r1
+        0xE58B_2004, // str  r2, [r11, #4]
+        0xE251_1001, // subs r1, r1, #1
+        0x1AFF_FFFA, // bne  0x1004
+        0xE350_0000, // cmp  r0, #0
+        0x0A00_0002, // beq  0x102C
+        0xE280_0001, // add  r0, r0, #1
+        0xEAFF_FFFE, // b    .
+        0xEAFF_FFFE, // b    .
+        0xEAFF_FFFE, // b    .
+    ]
+}
 
-    // The same seeding protocol as the differential test: the init of case 1
-    // Case 1's actual init, as recorded from the failure message
+fn main() {
+    let program = synthetic_program();
+    let init: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    // The single-step path and the cached path must start from the same seeded state.
     {
-        let init: u64 = 0xd2b70134096af2d2;
         let mut cached = new_cpu(&program, &mut Rng(init));
         let mut stepped = new_cpu(&program, &mut Rng(init));
 
-        // The pc and r11 trace of the first 59 single-step steps
+        // A short instruction trace (pc / word / r11) for the first steps.
         {
             let mut tr = new_cpu(&program, &mut Rng(init));
             for i in 0..59u64 {
@@ -88,8 +88,8 @@ fn main() {
             }
         }
         let _ = &stepped;
-        // Comparing point by point on executed count: run_cached_counted(k) may actually execute e_k instructions because of block
-        // granularity overshooting k, so the single-step path is topped up to the same e_k before comparing. Take the earliest divergence.
+        // Compare point by point at the same executed count: the cached path charges whole
+        // blocks, so it may execute more instructions than the requested budget.
         let mut first = None;
         for k in [28u64] {
             let mut c = new_cpu(&program, &mut Rng(init));
@@ -119,7 +119,7 @@ fn main() {
                     addr += 4;
                 }
                 println!("{} memory differences: {}", diffs.len(), diffs.join("; "));
-                // Find the block that produced the tail at 0x1174 and print its IR (with the r11 write highlighted)
+                // Find the block that produced the tail instruction and print its IR (with r11 writes marked).
                 let tail = c.state.pc();
                 let mut start = CODE;
                 let mut found = None;
@@ -164,7 +164,7 @@ fn main() {
                 println!("  block: {}", snapshot(&c));
                 println!("  step : {}", snapshot(&st));
             }
-            None => println!("no divergence within 128 instructions (could not reproduce)"),
+            None => println!("no divergence at the sampled instruction counts"),
         }
     }
 }

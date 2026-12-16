@@ -211,7 +211,7 @@ fn store_to_second_window_does_not_poison_absolute_store() {
 /// The whole-range window check fast path for `LDM`/`STM`: when a window other than 0 hits, the base register
 /// has to be that segment's host pointer, not the `WINDOW` (segment 0) the prologue loaded.
 ///
-/// The shape comes from a real branch point in a shipped application: `ldmia r1!, {r4}` then `cmp r4, #0` then `beq`.
+/// The program exercises a load-multiple followed by a test and a branch: `ldmia r1!, {r4}` then `cmp r4, #0` then `beq`.
 /// The data sits in segment 1 at `0x8100`, while segment 0's `0x4100` is deliberately written as 0 —
 /// so with the wrong base `r4` becomes 0, `Z` sets and the branch is taken.
 const SECOND_WINDOW_DATA: u32 = DATA_BASE + 0x100;

@@ -19,8 +19,8 @@ mod corpus;
 use corpus::{Case, SPIN_THUMB};
 use rynarmic::backend::wasm::layout::{MemoryWords, SideExit};
 use rynarmic::backend::wasm::{
-    CompileTicket, Compiled, WasmBackend, WasmInstance, WasmLayout, WasmRuntime, WasmRuntimeError,
-    WasmStop,
+    CompilePolicy, CompileTicket, Compiled, WasmBackend, WasmInstance, WasmLayout, WasmRuntime,
+    WasmRuntimeError, WasmStop,
 };
 use rynarmic::{Cpu, ExceptionKind, Memory};
 use wasmi::{Engine, Instance, Linker, Memory as WasmiMemory, MemoryType, Module, Store};
@@ -284,18 +284,47 @@ fn assert_same_guest(plain: &Cpu<StrictMemory>, fast: &Cpu<StrictMemory>, what: 
 ///
 /// The copy assumes the default layout, whose window starts at guest address 0 and therefore sits
 /// at offset 0 in the linear memory.
+/// Copy guest RAM into the module image through the layout's windows: a copy host's linear
+/// memory holds each window at its `host_offset`, not at its guest address.
+fn seed_windows(layout: &WasmLayout, ram: &[u8], linear: &mut [u8]) {
+    for window in layout.declared() {
+        let guest = window.guest_base as usize;
+        let host = window.host_offset as usize;
+        let len = window.len as usize;
+        if guest + len <= ram.len() && host + len <= linear.len() {
+            linear[host..host + len].copy_from_slice(&ram[guest..guest + len]);
+        }
+    }
+}
+
+/// The reverse of [`seed_windows`].
+fn restore_windows(layout: &WasmLayout, linear: &[u8], ram: &mut [u8]) {
+    for window in layout.declared() {
+        let guest = window.guest_base as usize;
+        let host = window.host_offset as usize;
+        let len = window.len as usize;
+        if guest + len <= ram.len() && host + len <= linear.len() {
+            ram[guest..guest + len].copy_from_slice(&linear[host..host + len]);
+        }
+    }
+}
+
 fn host_slice(cpu: &mut Cpu<StrictMemory>, budget: u64) -> u64 {
+    let layout = *cpu
+        .wasm_backend()
+        .expect("a wasm backend is installed")
+        .layout();
     let mut total = 0;
     while total < budget {
         let ram = cpu.memory.as_slice().to_vec();
-        if !cpu.wasm_sync_memory(|linear| linear[..ram.len()].copy_from_slice(&ram)) {
+        if !cpu.wasm_sync_memory(|linear| seed_windows(&layout, &ram, linear)) {
             break;
         }
         let run = cpu.run_wasm(budget - total);
         total += run.executed;
         let mut linear = Vec::new();
         if cpu.wasm_flush_memory(|memory| linear = memory[..RAM].to_vec()) {
-            cpu.memory.as_mut_slice().copy_from_slice(&linear);
+            restore_windows(&layout, &linear, cpu.memory.as_mut_slice());
         }
         if run.executed == 0 || !matches!(run.stop, WasmStop::Budget) {
             break;
@@ -307,17 +336,25 @@ fn host_slice(cpu: &mut Cpu<StrictMemory>, budget: u64) -> u64 {
 /// Moves the guest's bytes into the module's linear memory.
 fn push(cpu: &mut Cpu<StrictMemory>) {
     let ram = cpu.memory.as_slice().to_vec();
+    let layout = *cpu
+        .wasm_backend()
+        .expect("a wasm backend is installed")
+        .layout();
     let moved = cpu.wasm_sync_memory(|linear| {
-        linear[..ram.len()].copy_from_slice(&ram);
+        seed_windows(&layout, &ram, linear);
     });
     assert!(moved, "the entry at {:#x} should compile", cpu.state.pc());
 }
 
 /// Moves the module's bytes back into the guest's memory.
 fn pull(cpu: &mut Cpu<StrictMemory>) {
+    let layout = match cpu.wasm_backend() {
+        Some(backend) => *backend.layout(),
+        None => return,
+    };
     let mut linear = Vec::new();
     if cpu.wasm_flush_memory(|memory| linear = memory[..RAM].to_vec()) {
-        cpu.memory.as_mut_slice().copy_from_slice(&linear);
+        restore_windows(&layout, &linear, cpu.memory.as_mut_slice());
     }
 }
 
@@ -329,7 +366,7 @@ fn pull(cpu: &mut Cpu<StrictMemory>) {
 // is what `WasmRuntime::shared_memory` promises; the copy host above is the other model.
 // ---------------------------------------------------------------------------------------------
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The guest memory a shared host hands to `Cpu`: guest addresses go through the layout's windows
@@ -604,6 +641,88 @@ fn deferred_cpu(case: &Case, layout: WasmLayout) -> Cpu<SharedGuest> {
             inner,
             queue: Vec::new(),
             next: 0,
+        })),
+        layout,
+    );
+    cpu
+}
+
+/// A shared host that only ever compiles off-thread, the way a browser does: the queue can stall,
+/// its tickets land only after the caller returns, and asking it to compile on the caller's thread
+/// is the one thing it refuses to do.
+struct AsyncOnlyRuntime {
+    inner: SharedRuntime,
+    queue: Vec<(CompileTicket, Vec<u8>, WasmLayout)>,
+    next: u64,
+    /// Whether a ticket may land at all, shared with the test: `false` is a turn that never yields,
+    /// so nothing the host started can finish; `true` is the guest giving the thread back.
+    land: Rc<Cell<bool>>,
+    /// How many times the backend asked for a synchronous compile. Must stay zero.
+    sync_requests: Rc<Cell<usize>>,
+}
+
+impl WasmRuntime for AsyncOnlyRuntime {
+    fn instantiate(
+        &mut self,
+        _module: &[u8],
+        _layout: &WasmLayout,
+    ) -> Result<Box<dyn WasmInstance>, WasmRuntimeError> {
+        self.sync_requests.set(self.sync_requests.get() + 1);
+        panic!("a host that cannot compile synchronously was asked to");
+    }
+
+    fn shared_memory(&self) -> bool {
+        true
+    }
+
+    fn begin_instantiate(&mut self, module: &[u8], layout: &WasmLayout) -> Option<CompileTicket> {
+        let ticket = CompileTicket(self.next);
+        self.next += 1;
+        self.queue.push((ticket, module.to_vec(), *layout));
+        Some(ticket)
+    }
+
+    fn poll_instantiate(&mut self, ticket: CompileTicket) -> Compiled {
+        let Some(at) = self.queue.iter().position(|entry| entry.0 == ticket) else {
+            return Compiled::Pending;
+        };
+        if !self.land.get() {
+            return Compiled::Pending;
+        }
+        let (_, module, layout) = self.queue.remove(at);
+        match self.inner.instantiate(&module, &layout) {
+            Ok(instance) => Compiled::Ready(instance),
+            Err(error) => Compiled::Failed(error),
+        }
+    }
+
+    fn cancel_instantiate(&mut self, ticket: CompileTicket) {
+        self.queue.retain(|entry| entry.0 != ticket);
+    }
+
+    fn sync_instantiate_allowed(&self) -> bool {
+        false
+    }
+}
+
+fn async_only_cpu(
+    case: &Case,
+    layout: WasmLayout,
+    land: Rc<Cell<bool>>,
+    sync_requests: Rc<Cell<usize>>,
+) -> Cpu<SharedGuest> {
+    let inner = SharedRuntime::new(&layout);
+    let guest = SharedGuest::new(Rc::clone(&inner.store), inner.memory, &layout);
+    let mut cpu = Cpu::new(guest);
+    cpu.set_jit_enabled(false);
+    corpus::install(case, &mut cpu.memory, &mut cpu.state);
+    cpu.set_wasm_runtime(
+        Some(Box::new(AsyncOnlyRuntime {
+            inner,
+            queue: Vec::new(),
+            next: 0,
+            land,
+            sync_requests,
         })),
         layout,
     );
@@ -1039,12 +1158,56 @@ fn an_absolute_access_outside_every_window_side_exits_at_that_instruction() {
     assert_eq!(cpu.state.pc(), CODE + 8, "the self-loop branches to itself");
 }
 
+/// An unconditional side exit from a multi-block region must leave through the shared side-exit
+/// handler, not branch back into the dispatcher where RET (the block's fallthrough) can enter
+/// another block of the same region and keep running past the access that already exited.
+#[test]
+fn an_unconditional_side_exit_leaves_a_multi_block_region() {
+    let case = corpus::labelled(
+        "an_absolute_access_outside_every_window_side_exits_at_that_instruction",
+        "absolute-load-far",
+    );
+    let mut cpu = compiled(case);
+    push_allow_refusal(&mut cpu);
+
+    let blocks = cpu
+        .wasm_backend()
+        .unwrap()
+        .region_blocks(CODE, false)
+        .map(<[u32]>::to_vec);
+    assert!(
+        blocks.as_ref().is_some_and(|blocks| blocks.len() >= 2),
+        "the region spans the following self-loop block: {blocks:?}"
+    );
+
+    let outcome = cpu.run_wasm(65_536);
+    assert!(
+        matches!(outcome.stop, WasmStop::SideExit(_)),
+        "stop: {:?}",
+        outcome.stop
+    );
+    assert_eq!(
+        outcome.executed, 3,
+        "only the block that reached the access was charged, not the whole slice"
+    );
+    assert_eq!(
+        cpu.state.pc(),
+        CODE + 4,
+        "PC stays on the access instruction"
+    );
+    assert_eq!(cpu.state.r[1], 5, "the move before the access is visible");
+}
+
 /// Like [`push`], for an entry that is expected to be refused: the module memory is not reachable
 /// because no region exists, which is the point.
 fn push_allow_refusal(cpu: &mut Cpu<StrictMemory>) {
     let ram = cpu.memory.as_slice().to_vec();
+    let layout = *cpu
+        .wasm_backend()
+        .expect("a wasm backend is installed")
+        .layout();
     cpu.wasm_sync_memory(|linear| {
-        linear[..ram.len()].copy_from_slice(&ram);
+        seed_windows(&layout, &ram, linear);
     });
 }
 
@@ -1629,8 +1792,8 @@ fn a_thumb_region_dispatches_on_halfword_steps() {
     );
     assert_eq!(
         blocks,
-        Some(vec![CODE, CODE + 2]),
-        "two halfword-stepped blocks, and the block at CODE+6 truncated"
+        Some(vec![CODE, CODE + 2, CODE + 6]),
+        "all three halfword-stepped blocks share the region across the slot hole"
     );
     assert_eq!(fast.state.r[0], 0, "the loop counted down");
     assert_eq!(fast.state.r[0], plain.state.r[0]);
@@ -2600,13 +2763,7 @@ fn a_background_compile_is_interpreted_until_its_region_lands() {
 
     // The host answers after a fixed number of polls; a handful of calls is plenty.
     let mut calls = 0;
-    while cpu
-        .wasm_backend()
-        .unwrap()
-        .counters()
-        .regions_async_ready
-        == 0
-    {
+    while cpu.wasm_backend().unwrap().counters().regions_async_ready == 0 {
         calls += 1;
         assert!(calls < 100, "the background compile never landed");
         let _ = cpu.run_wasm(8);
@@ -2624,6 +2781,89 @@ fn a_background_compile_is_interpreted_until_its_region_lands() {
     let later = cpu.run_wasm(8);
     assert_eq!(later.stop, WasmStop::Budget);
     assert_eq!(cpu.state.r[2], 0x42);
+}
+
+/// A full ticket queue must not turn into a compile on the caller's thread.
+///
+/// A browser's queue fills in exactly one situation — a turn that never yields, so its compiles
+/// cannot land — and that is the situation where a synchronous compile costs a frame or a second
+/// rather than a microsecond. The entry has to stay interpreted and be retried once the queue
+/// drains; nothing may be given up on.
+#[test]
+fn a_full_ticket_queue_never_falls_back_to_a_synchronous_compile() {
+    let case = corpus::Case::new("async-only-full-queue", corpus::Code::Arm(STORE_THEN_BX))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42), (14, 0x1020)]))
+        .writes(SECOND_REGION);
+    // One ticket slot, and nothing lands while the call below runs: that is what a browser's
+    // compile promise looks like from inside a turn that never lets the task queue run.
+    let land = Rc::new(Cell::new(false));
+    let sync_requests = Rc::new(Cell::new(0));
+    let mut cpu = async_only_cpu(
+        &case,
+        shared_layout(),
+        Rc::clone(&land),
+        Rc::clone(&sync_requests),
+    );
+    cpu.wasm_backend_mut().unwrap().set_cache_limits(1, 4);
+
+    // One call walks into both entries: the first fills the queue, the second finds it full.
+    let first = cpu.run_wasm(8);
+    assert_eq!(
+        sync_requests.get(),
+        0,
+        "a full queue must never be answered with a compile on this thread"
+    );
+    assert!(first.executed > 0, "the interpreter kept the guest moving");
+    assert_eq!(cpu.memory.peek(0x100), 0x42, "the store still happened");
+    {
+        let backend = cpu.wasm_backend().unwrap();
+        let counters = backend.counters();
+        assert_eq!(counters.regions_queued, 1, "counters: {counters:?}");
+        assert!(
+            counters.regions_stalled >= 1,
+            "entries met with a full queue are counted as stalled, not as built: {counters:?}"
+        );
+        assert_eq!(counters.regions_compiled, 0, "counters: {counters:?}");
+        assert!(
+            backend.region_blocks(0x1000, false).is_none(),
+            "a queued entry is not cached until it lands"
+        );
+    }
+
+    // Let the queue drain: `land.set(true)` is the guest finally giving the thread back, so the
+    // ticket the host was holding can finish — and every later call can queue one more entry. The
+    // guest keeps moving throughout and no entry is dropped: the block it is parked on ends up
+    // cached.
+    land.set(true);
+    let mut calls = 0;
+    loop {
+        let (pc, thumb) = (cpu.state.pc(), cpu.state.thumb());
+        if cpu
+            .wasm_backend()
+            .unwrap()
+            .region_blocks(pc, thumb)
+            .is_some()
+        {
+            break;
+        }
+        calls += 1;
+        assert!(calls < 100, "a stalled entry never got a second chance");
+        let _ = cpu.run_wasm(8);
+    }
+    assert_eq!(sync_requests.get(), 0, "no path may compile synchronously");
+    let counters = cpu.wasm_backend().unwrap().counters();
+    assert!(
+        counters.regions_queued >= 2,
+        "the stalled entries were retried and queued: {counters:?}"
+    );
+    assert!(
+        counters.regions_async_ready >= 1,
+        "a background compile landed once the queue had room: {counters:?}"
+    );
+    assert_eq!(
+        cpu.state.r[2], 0x42,
+        "the load saw the store through the shared memory"
+    );
 }
 
 #[test]
@@ -2877,4 +3117,612 @@ fn a_copy_host_still_has_to_seed_the_module_memory() {
     let run = seeded.run_wasm(4);
     assert!(run.executed > 0);
     assert_eq!(seeded.state.r[2], 0x42);
+}
+
+// ---------------------------------------------------------------------------------------------
+// E. Demand priority: spend the scarce compile slots on the entries that ask for them.
+// ---------------------------------------------------------------------------------------------
+
+/// An entry the guest visits once is cheaper interpreted than compiled, and demand priority is the
+/// policy that says so.
+#[test]
+fn demand_priority_leaves_a_once_visited_entry_to_the_interpreter() {
+    let case = corpus::Case::new("demand-cold", corpus::Code::Arm(STORE_THEN_BX))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42), (14, 0x1020)]))
+        .writes(SECOND_REGION);
+    let mut cpu = shared_cpu(&case, shared_layout());
+    cpu.wasm_backend_mut()
+        .unwrap()
+        .set_compile_policy(CompilePolicy::Demand);
+
+    let run = cpu.run_wasm(1);
+    assert_eq!(run.stop, WasmStop::Budget);
+    let backend = cpu.wasm_backend().unwrap();
+    let counters = backend.counters();
+    assert_eq!(
+        counters.regions_compiled, 0,
+        "nothing is worth compiling on the first sighting: {counters:?}"
+    );
+    assert!(counters.regions_cold >= 1, "counters: {counters:?}");
+    assert_eq!(counters.demands_tracked, 1, "counters: {counters:?}");
+    assert!(backend.region_blocks(0x1000, false).is_none());
+}
+
+/// The other half: an entry the guest keeps coming back to does get one of the slots, and it is
+/// demand that decided it, not the order it was met in.
+#[test]
+fn demand_priority_compiles_the_entry_the_guest_keeps_returning_to() {
+    let case = corpus::Case::new("demand-hot", corpus::Code::Arm(STORE_THEN_LOAD))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut cpu = shared_cpu(&case, shared_layout());
+    cpu.wasm_backend_mut()
+        .unwrap()
+        .set_compile_policy(CompilePolicy::Demand);
+
+    // The block spins on itself, so the guest parks on one entry and asks again every call.
+    let mut compiled_at = None;
+    for call in 0..80 {
+        let _ = cpu.run_wasm(8);
+        if cpu.wasm_backend().unwrap().region_count() > 0 {
+            compiled_at = Some(call);
+            break;
+        }
+    }
+    let compiled_at = compiled_at.expect("a self-looping entry never became hot enough");
+    let counters = cpu.wasm_backend().unwrap().counters();
+    assert!(counters.regions_cold > 0, "counters: {counters:?}");
+    assert_eq!(
+        counters.regions_hot, 1,
+        "the slot went to the entry that asked: {counters:?}"
+    );
+    assert_eq!(cpu.state.r[2], 0x42, "the load still saw the store");
+    // A spin loop asks again inside the same call, so "hot" can be reached before the call ends;
+    // what the policy guarantees is that it was cold at least once first, not that a call boundary
+    // came between.
+    let _ = compiled_at;
+}
+
+/// Switching the policy may change what is compiled, never what the guest sees.
+#[test]
+fn demand_priority_changes_nothing_the_guest_can_observe() {
+    let case = corpus::Case::new("demand-vs-onentry", corpus::Code::Arm(STORE_THEN_LOAD))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut eager = shared_cpu(&case, shared_layout());
+    let mut demand = shared_cpu(&case, shared_layout());
+    demand
+        .wasm_backend_mut()
+        .unwrap()
+        .set_compile_policy(CompilePolicy::Demand);
+
+    for _ in 0..8 {
+        let _ = eager.run_wasm(8);
+        let _ = demand.run_wasm(8);
+    }
+    let eager_counters = eager.wasm_backend().unwrap().counters();
+    let demand_counters = demand.wasm_backend().unwrap().counters();
+    assert!(
+        eager_counters.regions_compiled >= 1,
+        "the entry policy compiles on the first call: {eager_counters:?}"
+    );
+    assert!(
+        demand_counters.regions_compiled <= eager_counters.regions_compiled,
+        "demand must never compile more than entering every entry does: {demand_counters:?}"
+    );
+    assert_same_shared_guest(&eager, &demand, "demand priority diverged");
+}
+
+/// The shared-memory twin of [`assert_same_guest`]: same fields, but the guest's RAM is read
+/// through the layout's window instead of a flat fixture buffer.
+fn assert_same_shared_guest(plain: &Cpu<SharedGuest>, fast: &Cpu<SharedGuest>, what: &str) {
+    for index in 0..16 {
+        assert_eq!(
+            fast.state.r[index], plain.state.r[index],
+            "{what}: r{index} diverged"
+        );
+    }
+    assert_eq!(
+        fast.state.cpsr.bits(),
+        plain.state.cpsr.bits(),
+        "{what}: CPSR"
+    );
+    assert_eq!(fast.state.pc(), plain.state.pc(), "{what}: PC");
+    for addr in [0x100u32, 0x104, 0x108] {
+        assert_eq!(
+            fast.memory.peek(addr),
+            plain.memory.peek(addr),
+            "{what}: memory at {addr:#x} diverged"
+        );
+    }
+}
+
+/// A spin loop asks several times inside one call, so it can cross the bar before the call returns -
+/// and the entry it left behind is what stays cold.
+#[test]
+fn demand_priority_counts_every_request_not_every_call() {
+    let case = corpus::Case::new("demand-requests", corpus::Code::Arm(STORE_THEN_LOAD))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut cpu = shared_cpu(&case, shared_layout());
+    cpu.wasm_backend_mut()
+        .unwrap()
+        .set_compile_policy(CompilePolicy::Demand);
+
+    // One call, one budget's worth of spinning: the entry behind the branch asks once, the branch
+    // target asks once per iteration of the block it heads.
+    let _ = cpu.run_wasm(8);
+    let counters = cpu.wasm_backend().unwrap().counters();
+    assert!(
+        counters.demands_tracked >= 2,
+        "both entries were met: {counters:?}"
+    );
+    assert!(
+        counters.regions_cold >= 1,
+        "the first sighting of each entry is interpreted: {counters:?}"
+    );
+    assert!(
+        cpu.wasm_backend().unwrap().region_count() >= 1,
+        "the entry that asked repeatedly inside the call is worth a slot: {counters:?}"
+    );
+}
+
+/// A call that ends by raising does not deserve the whole slice's budget as "executed".
+///
+/// The count is what the host charges virtual time with, so a raise that reports the slice makes the
+/// clock jump a whole slice's worth for a two-instruction block: the guest then believes far more
+/// time passed than did.
+#[test]
+fn a_raise_reports_what_it_ran_not_the_whole_slice() {
+    let case = corpus::labelled(
+        "svc_and_bkpt_compile_and_stop_at_the_raising_instruction",
+        "svc",
+    );
+    let mut cpu = compiled(case);
+    push(&mut cpu);
+    let outcome = cpu.run_wasm(65_536);
+    assert_eq!(
+        outcome.stop,
+        WasmStop::Raised(ExceptionKind::SoftwareInterrupt(0x12))
+    );
+    assert!(
+        outcome.executed <= 8,
+        "a two-instruction block reported {} executed with a slice budget",
+        outcome.executed
+    );
+}
+
+/// A raise that is the entry instruction of a compiled region must stop at that instruction.
+///
+/// Re-entering the dispatch with `RET` set to the raising PC lands back on this block; the raise
+/// has to leave the module, not spin raising the same SVC until the slice budget is gone.
+#[test]
+fn a_raise_at_a_block_entry_reports_its_own_instructions() {
+    static RAISE_AT_ENTRY: [u32; 2] = [0xEF00_0012, corpus::B_SELF];
+    let case = corpus::Case::new("raise-at-block-entry", corpus::Code::Arm(&RAISE_AT_ENTRY));
+    let mut cpu = compiled(&case);
+    push(&mut cpu);
+    let outcome = cpu.run_wasm(65_536);
+    assert_eq!(
+        outcome.stop,
+        WasmStop::Raised(ExceptionKind::SoftwareInterrupt(0x12))
+    );
+    assert!(
+        outcome.executed <= 8,
+        "a one-instruction raise block reported {} executed with a 64k slice",
+        outcome.executed
+    );
+}
+
+/// The browser host's shape: a shared-memory runtime must see the same stop and the same small
+/// charge when the raising block is the region's entry.
+#[test]
+fn a_raise_at_a_block_entry_reports_its_own_instructions_under_a_shared_memory() {
+    static RAISE_AT_ENTRY: [u32; 2] = [0xEF00_0012, corpus::B_SELF];
+    let case = corpus::Case::new(
+        "shared-raise-at-block-entry",
+        corpus::Code::Arm(&RAISE_AT_ENTRY),
+    );
+    let mut cpu = shared_cpu(&case, shared_layout());
+    for call in 0..2 {
+        let outcome = cpu.run_wasm(65_536);
+        assert_eq!(
+            outcome.stop,
+            WasmStop::Raised(ExceptionKind::SoftwareInterrupt(0x12)),
+            "call {call}"
+        );
+        assert_eq!(
+            cpu.state.pc(),
+            CODE,
+            "call {call}: PC at the raising instruction"
+        );
+        assert!(
+            outcome.executed <= 8,
+            "call {call}: a one-instruction raise reported {} executed",
+            outcome.executed
+        );
+    }
+}
+
+/// The same raise from a non-entry slot and across repeated calls: the stop leaves the module,
+/// returns PC at the instruction, and charges only that block every time.
+#[test]
+fn a_raise_in_a_later_slot_leaves_the_module_every_time() {
+    // `b 0x1004` (entry slot 0) -> `svc #0x12` (slot 1) -> `b .`
+    static RAISE_IN_SLOT_ONE: [u32; 3] = [0xEAFF_FFFF, 0xEF00_0012, corpus::B_SELF];
+    let case = corpus::Case::new("raise-in-later-slot", corpus::Code::Arm(&RAISE_IN_SLOT_ONE));
+    let mut cpu = compiled(&case);
+    push(&mut cpu);
+    for call in 0..4 {
+        cpu.state.set_pc(CODE);
+        let outcome = cpu.run_wasm(65_536);
+        assert_eq!(
+            outcome.stop,
+            WasmStop::Raised(ExceptionKind::SoftwareInterrupt(0x12)),
+            "call {call}"
+        );
+        assert_eq!(
+            cpu.state.pc(),
+            CODE + 4,
+            "call {call}: PC stops at the raising instruction"
+        );
+        assert!(
+            outcome.executed <= 8,
+            "call {call}: a two-instruction path reported {} executed with a 64k slice",
+            outcome.executed
+        );
+    }
+}
+
+/// A predicated raise on a block's entry exits the module from inside the guard, not by looping
+/// back into the dispatcher until the slice budget is gone.
+#[test]
+fn a_predicated_raise_at_a_block_entry_exits_the_module() {
+    // `svceq #0x12` at the entry with Z set, then `b .`
+    static COND_RAISE: [u32; 2] = [0x0F00_0012, corpus::B_SELF];
+    let case = corpus::Case::new("predicated-raise-at-entry", corpus::Code::Arm(&COND_RAISE))
+        .cpsr(0x4000_001F); // Z = 1, so EQ holds
+    let mut cpu = compiled(&case);
+    push(&mut cpu);
+    let outcome = cpu.run_wasm(65_536);
+    assert!(
+        matches!(
+            outcome.stop,
+            WasmStop::Raised(ExceptionKind::SoftwareInterrupt(0x12))
+        ),
+        "stop: {:?} executed={} pc={:#x}",
+        outcome.stop,
+        outcome.executed,
+        cpu.state.pc()
+    );
+    assert_eq!(cpu.state.pc(), CODE, "PC stops at the raising instruction");
+    assert!(
+        outcome.executed <= 8,
+        "a predicated raise reported {} executed with a 64k slice",
+        outcome.executed
+    );
+}
+
+/// A raised demand floor keeps an entry interpreted until it has really been asked that often.
+#[test]
+fn a_demand_floor_keeps_an_entry_interpreted_until_it_is_asked_enough() {
+    let case = corpus::Case::new("demand-floor", corpus::Code::Arm(STORE_THEN_LOAD))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut cpu = shared_cpu(&case, shared_layout());
+    {
+        let backend = cpu.wasm_backend_mut().unwrap();
+        backend.set_compile_policy(CompilePolicy::Demand);
+        backend.set_demand_min_hits(64);
+        backend.set_demand_share(32);
+        assert_eq!(backend.demand_bar(), 64, "the floor is the initial bar");
+    }
+    for _ in 0..3 {
+        let _ = cpu.run_wasm(8);
+    }
+    assert_eq!(
+        cpu.wasm_backend().unwrap().region_count(),
+        0,
+        "a few requests stay well under the floor"
+    );
+    for _ in 0..25 {
+        let _ = cpu.run_wasm(8);
+    }
+    let backend = cpu.wasm_backend().unwrap();
+    let counters = backend.counters();
+    assert!(
+        counters.regions_compiled >= 1,
+        "after enough requests the hot entry compiled: {counters:?}"
+    );
+    assert!(
+        counters.regions_cold >= 64,
+        "it stayed cold until the floor was reached: {counters:?}"
+    );
+    assert_eq!(cpu.state.r[2], 0x42, "the store/load pair still works");
+}
+
+/// A region whose calls mostly bounce out for a side exit is retired and stays interpreted.
+#[test]
+fn a_region_that_mostly_side_exits_is_retired_and_stays_interpreted() {
+    let case = corpus::labelled(
+        "an_absolute_access_outside_every_window_side_exits_at_that_instruction",
+        "absolute-load-far",
+    );
+    let mut cpu = compiled(case);
+    push_allow_refusal(&mut cpu);
+
+    for call in 1..=4 {
+        cpu.state.set_pc(CODE);
+        let outcome = cpu.run_wasm(4);
+        assert!(
+            matches!(outcome.stop, WasmStop::SideExit(_)),
+            "call {call} should reach the access and side-exit: {:?}",
+            outcome.stop
+        );
+    }
+    let counters = cpu.wasm_backend().unwrap().counters();
+    assert_eq!(
+        counters.regions_demoted, 1,
+        "four calls, every one a side exit, retire the region: {counters:?}"
+    );
+    assert_eq!(
+        cpu.wasm_backend().unwrap().region_blocks(CODE, false),
+        None,
+        "the retired region is gone from the cache"
+    );
+    assert!(
+        !cpu.wasm_backend().unwrap().needs_compilation(CODE, false),
+        "the entry is remembered as unprofitable"
+    );
+
+    // The interpreter serves the entry from here on: no host-side side exit, no recompile.
+    let side_before = counters.side_exits;
+    let compiled_before = counters.instructions_compiled;
+    cpu.state.set_pc(CODE);
+    let outcome = cpu.run_wasm(8);
+    assert_eq!(outcome.stop, WasmStop::Budget);
+    assert!(outcome.executed >= 2, "the blocked moved forward");
+    assert_eq!(cpu.state.r[1], 5, "the move before the access ran");
+    assert_ne!(cpu.state.pc(), CODE, "the guest advanced");
+    let after = cpu.wasm_backend().unwrap().counters();
+    assert_eq!(
+        after.side_exits, side_before,
+        "an interpreted block does not report a side exit: {after:?}"
+    );
+    assert_eq!(
+        after.instructions_compiled, compiled_before,
+        "no compiled work after retirement: {after:?}"
+    );
+    assert_eq!(after.regions_compiled, counters.regions_compiled);
+}
+
+/// The region cache evicts the least recently used region, not the first inserted one.
+#[test]
+fn the_region_cache_evicts_the_least_recently_used_region() {
+    // Three independent self-loops at CODE, CODE+8, CODE+16.
+    static WORDS: [u32; 6] = [
+        0xE3A0_0001,
+        corpus::B_SELF, // mov r0, #1 ; b .
+        0xE3A0_1002,
+        corpus::B_SELF, // mov r1, #2 ; b .
+        0xE3A0_2003,
+        corpus::B_SELF, // mov r2, #3 ; b .
+    ];
+    let case = corpus::Case::new("lru-region-eviction", corpus::Code::Arm(&WORDS));
+    let mut cpu = compiled(&case);
+    cpu.wasm_backend_mut().unwrap().set_cache_limits(2, 8);
+
+    let run_at = |cpu: &mut Cpu<StrictMemory>, pc: u32| {
+        cpu.state.set_pc(pc);
+        let _ = cpu.run_wasm(4);
+    };
+    run_at(&mut cpu, CODE); // A
+    run_at(&mut cpu, CODE + 8); // B
+    run_at(&mut cpu, CODE); // A again -> newest
+    run_at(&mut cpu, CODE + 0x10); // C -> evicts B under LRU (A under FIFO)
+
+    let backend = cpu.wasm_backend().unwrap();
+    let counters = backend.counters();
+    assert_eq!(counters.regions_compiled, 3, "counters: {counters:?}");
+    assert_eq!(counters.regions_evicted, 1, "counters: {counters:?}");
+    assert!(
+        backend.region_blocks(CODE, false).is_some(),
+        "the recently used region stayed: A={:?} B={:?} C={:?} counters={counters:?}",
+        backend.region_blocks(CODE, false),
+        backend.region_blocks(CODE + 8, false),
+        backend.region_blocks(CODE + 0x10, false)
+    );
+    assert!(
+        backend.region_blocks(CODE + 8, false).is_none(),
+        "the least recently used region was evicted"
+    );
+    assert!(
+        backend.region_blocks(CODE + 0x10, false).is_some(),
+        "the new region was installed"
+    );
+    assert_eq!(cpu.state.r[2], 3, "the third program ran");
+}
+
+/// With handback on, a block without a region comes back to the host as `Fallback` instead of
+/// being interpreted inside the crate, and the region entries list where to come back.
+#[test]
+fn handback_returns_a_block_without_a_region_and_lists_region_entries() {
+    static WORDS: [u32; 2] = [0xE3A0_0001, corpus::B_SELF]; // mov r0, #1 ; b .
+    let case = corpus::Case::new("handback", corpus::Code::Arm(&WORDS));
+    let mut cpu = compiled(&case);
+    cpu.set_wasm_handback(true);
+    cpu.set_compile_budget(Some(0));
+
+    let first = cpu.run_wasm(8);
+    assert_eq!(
+        first.stop,
+        WasmStop::Fallback,
+        "a deferred entry is handed back: {:?}",
+        first.stop
+    );
+    assert_eq!(first.executed, 0, "nothing ran inside the crate");
+    assert_eq!(
+        cpu.state.pc(),
+        CODE,
+        "PC stays on the entry the host must serve"
+    );
+    assert!(
+        cpu.wasm_region_entries().is_empty(),
+        "no region is cached yet"
+    );
+
+    cpu.set_compile_budget(None);
+    let second = cpu.run_wasm(8);
+    assert_eq!(second.stop, WasmStop::Budget);
+    assert!(
+        second.executed >= 2,
+        "the compiled region ran: {:?}",
+        second
+    );
+    assert!(
+        cpu.wasm_region_entries()
+            .iter()
+            .any(|&(pc, thumb)| pc == CODE && !thumb),
+        "the compiled entry is listed for the handback host"
+    );
+}
+
+/// The region granularity is configurable: at one block per region, each compiled module belongs
+/// to exactly the entry that asked for it, and the entry version tracks every entry-set change.
+#[test]
+fn region_granularity_can_be_limited_to_one_block() {
+    let case = corpus::case("a_thumb_region_carries_four_dense_blocks");
+    let mut fast = compiled(case);
+    {
+        let backend = fast.wasm_backend_mut().unwrap();
+        assert_eq!(backend.max_region_blocks(), 16);
+        let before = backend.region_version();
+        backend.set_max_region_blocks(1);
+        assert_eq!(backend.max_region_blocks(), 1);
+        assert_eq!(backend.region_version(), before);
+    }
+    push(&mut fast);
+    {
+        let backend = fast.wasm_backend().unwrap();
+        assert_eq!(
+            backend.region_blocks(CODE, true).map(<[u32]>::to_vec),
+            Some(vec![CODE]),
+            "the entry region holds only the entry block"
+        );
+        assert!(
+            backend.region_version() > 0,
+            "installing a region bumps the entry version"
+        );
+    }
+
+    let executed = host_slice(&mut fast, 8);
+    assert!(
+        executed >= 2,
+        "the single-block region still runs the guest"
+    );
+    let backend = fast.wasm_backend().unwrap();
+    assert_eq!(backend.region_blocks(CODE, true), Some(&[CODE][..]));
+    assert!(
+        backend.region_blocks(CODE + 2, true).is_some(),
+        "the next block compiled as its own entry"
+    );
+    let installed = backend.region_version();
+    fast.wasm_backend_mut().unwrap().invalidate();
+    assert_ne!(
+        fast.wasm_backend().unwrap().region_version(),
+        installed,
+        "invalidation bumps the entry version"
+    );
+}
+
+/// An absolute (PC-relative literal) access must be rebased through the covering window's host
+/// offset. On a shared-memory host that offset is a page pointer, not the guest address, so using
+/// the guest address directly read unrelated bytes at that numeric linear-memory offset.
+#[test]
+fn an_absolute_access_loads_through_a_non_identity_window() {
+    // movs r1, #5 ; ldr r0, [pc, #4] (literal at CODE+8) ; b .
+    let case = corpus::Case::new(
+        "literal-non-identity",
+        corpus::Code::Thumb(&[0x2105, 0x4801, 0xE7FE]),
+    )
+    .writes(&[corpus::Write::Word(CODE + 8, 0xDEAD_BEEF)])
+    .cpsr(corpus::THUMB_SUPERVISOR)
+    .budget(4);
+    let layout = WasmLayout {
+        windows: [
+            Some(rynarmic::backend::wasm::WasmWindow {
+                guest_base: CODE,
+                len: 0x1000,
+                host_offset: 0x1_0000,
+                writable: true,
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+        state_offset: 0x2_0000,
+        scratch_offset: 0x2_0100,
+        min_pages: 3,
+        max_pages: None,
+    };
+    let mut cpu = shared_cpu(&case, layout);
+    let outcome = cpu.run_wasm(4);
+    assert_eq!(outcome.stop, WasmStop::Budget, "outcome: {outcome:?}");
+    assert_eq!(
+        cpu.state.r[0], 0xDEAD_BEEF,
+        "the literal was read through the window's host offset"
+    );
+    assert_eq!(cpu.state.r[1], 5, "the move before the load ran");
+}
+
+/// `push`/`pop` (LDM/STM) guard each word; the guard rebases the base onto its window's host
+/// offset, so the cursor of the next word must come from a saved guest address rather than from
+/// the rebased value. A non-identity stack window catches the difference.
+#[test]
+fn a_multiple_transfer_steps_through_non_identity_windows() {
+    let case = corpus::case("a_thumb_push_pop_round_trip_matches_the_interpreter");
+    let layout = WasmLayout {
+        windows: [
+            Some(rynarmic::backend::wasm::WasmWindow {
+                guest_base: 0x1000,
+                len: 0x2000,
+                host_offset: 0x1_0000,
+                writable: true,
+            }),
+            Some(rynarmic::backend::wasm::WasmWindow {
+                guest_base: 0x3000,
+                len: 0x1000,
+                host_offset: 0x2_0000,
+                writable: true,
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+        state_offset: 0x3_0000,
+        scratch_offset: 0x3_0100,
+        min_pages: 4,
+        max_pages: None,
+    };
+    let mut cpu = shared_cpu(case, layout);
+    let executed = {
+        let mut total = 0;
+        while total < 16 {
+            let outcome = cpu.run_wasm(16 - total);
+            total += outcome.executed;
+            if outcome.executed == 0 || !matches!(outcome.stop, WasmStop::Budget) {
+                break;
+            }
+        }
+        total
+    };
+    assert!(executed >= 4, "the push/pop program ran: {executed}");
+    assert_eq!(cpu.state.r[1], 16, "the interpreter's sum");
+    assert_eq!(cpu.state.r[4], 0x1111, "pop restored r4");
+    assert_eq!(cpu.state.r[5], 0x2222, "pop restored r5");
+    assert_eq!(cpu.state.r[13], 0x3000, "pop restored the stack pointer");
+    assert_eq!(cpu.state.pc(), SPIN_THUMB, "pop {{pc}} jumped");
 }

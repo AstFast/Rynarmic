@@ -56,7 +56,57 @@
 //! two copy hooks ([`WasmBackend::with_memory`], [`WasmBackend::last_region_memory_mut`]) then
 //! answer `None`, and [`crate::Cpu::wasm_sync_memory`] is a documented no-op.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// A multiply-xor hasher for the backend's `(pc, thumb)` tables.
+///
+/// The fallback driver asks "is there a region for this block" for every interpreted block —
+/// millions of times per slice on a guest whose working set exceeds a frame's compile quota — and
+/// the default `RandomState`'s SipHash round function showed up as a large share of that loop.
+/// The keys are a guest address and a bit; folding them with one multiply-xor each is enough for
+/// a short-lived local cache table.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut value = self.0;
+        for &byte in bytes {
+            value = (value ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = value;
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.0 = (self.0 ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0 ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type KeyBuildHasher = BuildHasherDefault<KeyHasher>;
+/// A map keyed by an entry `(pc, thumb)` — the fallback path's hot lookups.
+type KeyMap<V> = HashMap<(u32, bool), V, KeyBuildHasher>;
+
+/// The entry is refused: the emitter has no module for it until invalidation.
+const REFUSED: u8 = 1;
+/// The entry was turned away while the compile queue was full and the host cannot compile here.
+const STALLED: u8 = 2;
+/// The entry already has a background compile in flight.
+const PENDING: u8 = 4;
+/// The entry's region was retired after its observed calls mostly side-exited with little work.
+const UNPROFITABLE: u8 = 8;
 
 use crate::block::{self, BasicBlock, Translation};
 use crate::cpu::ExceptionKind;
@@ -74,6 +124,12 @@ use super::{BatchOptions, compile_batch_inline_with_layout};
 /// loop usually fits in one region.
 pub const MAX_REGION_BLOCKS: usize = 16;
 
+/// Upper bound for [`WasmBackend::set_max_region_blocks`].
+///
+/// [`plan_region`] keeps [`MAX_REGION_BLOCKS`] for its callers, while a host may ask the backend
+/// for a larger region to cover a longer hot loop.
+const MAX_CONFIGURED_REGION_BLOCKS: usize = 64;
+
 /// How far (in bytes of guest address space) a region may reach from its entry.
 pub const MAX_REGION_SPAN: u32 = 0x1000;
 
@@ -82,6 +138,56 @@ pub const MAX_CACHED_REGIONS: usize = 256;
 
 /// How many emitted modules are kept by content hash for reuse after invalidation.
 pub const MAX_CACHED_MODULES: usize = 64;
+
+/// How many entry demands are remembered before the counts are dropped as a cache.
+///
+/// Bounded like `refused`: a guest that walks a long run of addresses must not leak, and forgetting
+/// a count costs that entry its history, never its correctness — the next sighting starts it over.
+pub const MAX_TRACKED_DEMANDS: usize = 65536;
+
+/// How many hit-count buckets the demand distribution is kept in.
+///
+/// The floors double-ish from 1 to 4096+, so the bar is a bucket lookup rather than a sort while
+/// still separating a hot self-loop from a block met a few hundred times.
+const DEMAND_BUCKETS: usize = 12;
+
+/// How many hits are counted before the demand bar is recomputed.
+///
+/// The bar is read on the hot path, so it is refreshed in batches: 256 hits is a fraction of one
+/// interpreted block's cost in the aggregate, and the bar moves by whole buckets, which are orders
+/// of magnitude apart anyway.
+const DEMAND_REFRESH: u32 = 256;
+
+/// One region in `DEFAULT_DEMAND_SHARE` entries is worth compiling by default: the hottest 3%.
+///
+/// A frame can absorb a handful of regions, and a pack's working set is thousands of entries, so
+/// the top few percent is the only slice that can be served. [`WasmBackend::set_demand_share`]
+/// moves it.
+const DEFAULT_DEMAND_SHARE: usize = 32;
+
+/// How many side-exit sites are remembered. A hot-spot list, not a log: past a few dozen entries
+/// the tail is all ones.
+const MAX_SIDE_EXIT_SITES: usize = 128;
+
+/// When the backend may compile a region the guest has not entered before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompilePolicy {
+    /// Compile each entry the first time the guest reaches it.
+    ///
+    /// The right default: a native engine compiles in microseconds, and a guest that runs each
+    /// address once is still better off compiled than interpreted. It is also what every host did
+    /// before demand was counted, so nothing that does not ask for the other policy changes.
+    #[default]
+    OnEntry,
+    /// Interpret an entry until it has asked often enough to be worth one of the frame's slots.
+    ///
+    /// A browser compiles a region as a whole module, at a cost measured per frame rather than per
+    /// instruction, and it can only land those compiles between frames. A pack therefore reaches
+    /// thousands of entries for every region it can afford, and the entries worth affording are the
+    /// ones the guest keeps coming back to. [`WasmBackend::set_compile_policy`] switches it on;
+    /// [`WasmBackend::set_demand_share`] decides how large that top slice is.
+    Demand,
+}
 
 /// What stopped one call into a region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +206,13 @@ pub enum WasmStop {
     /// The module raised a `SVC`/`BKPT`. PC is at the raising instruction, which is where the
     /// interpreter leaves it, and the register file and CPSR already reflect everything before it.
     Raised(ExceptionKind),
+    /// The entry has no compiled region to run and the host asked for fallback blocks to be
+    /// handed back ([`crate::Cpu::set_wasm_handback`]).
+    ///
+    /// Nothing ran inside the module for this call beyond `executed`; PC is on the entry the
+    /// host should interpret itself. The host re-enters when it reaches an address listed by
+    /// [`crate::Cpu::wasm_region_entries`], which is where a cached region starts again.
+    Fallback,
     /// The engine refused to run the module (a trap, an out-of-bounds access, a broken module).
     EngineTrap,
     /// The interpreter raised (a `SVC`, a `BKPT`, an unsupported encoding) while serving a block
@@ -150,6 +263,10 @@ pub struct WasmCounters {
     pub regions_deferred: usize,
     /// Regions dropped by the cache size limit.
     pub regions_evicted: usize,
+    /// Regions dropped because their own calls showed them unprofitable: mostly side exits with
+    /// little compiled work between them. The entry is remembered as unprofitable like a refusal,
+    /// so the next frame's compile quota goes to entries that can keep control in the module.
+    pub regions_demoted: usize,
     /// Words copied between the guest state and the module across all calls: sixteen registers each
     /// way plus the control slots, before any region shrinks it to what it actually touches. For a
     /// host measuring its own per-call cost, this is the number that matters for short slices.
@@ -168,6 +285,42 @@ pub struct WasmCounters {
     pub regions_queued: usize,
     /// Background compilations that completed and were installed.
     pub regions_async_ready: usize,
+    /// Region builds left to the interpreter because every ticket slot was taken and the host
+    /// cannot compile on the caller's thread
+    /// ([`super::WasmRuntime::sync_instantiate_allowed`]).
+    ///
+    /// Not a refusal: the entry is retried once a slot frees up, so a guest parked on it is
+    /// interpreted until then. A host that watches this climb while `regions_async_ready` stands
+    /// still is looking at a queue that never drains — its compiles cannot finish because the
+    /// thread never yields, which is a scheduling problem on its side — rather than at code the
+    /// backend could not handle.
+    pub regions_stalled: usize,
+    /// Entries left to the interpreter because they had not asked often enough to be worth a
+    /// compile slot ([`CompilePolicy::Demand`]).
+    ///
+    /// Not a refusal and not a failure: this is the backend declining to spend a frame's compile
+    /// capacity on code that runs once. A host reading it beside `regions_hot` can see how sharply
+    /// the guest's code splits into recurring and one-off.
+    pub regions_cold: usize,
+    /// Entries that did reach the demand bar and went on to be compiled or queued.
+    pub regions_hot: usize,
+    /// Entries whose demand is currently counted. Saturates at
+    /// [`MAX_TRACKED_DEMANDS`](crate::backend::wasm::MAX_TRACKED_DEMANDS), where the counts are
+    /// dropped and start over.
+    pub demands_tracked: usize,
+    /// Guest instructions the compiled regions retired, as the modules themselves charged them.
+    ///
+    /// A host that compares this against `Cpu::steps` gets the share of the work that ran compiled:
+    /// the one number that says whether translation is buying anything at all, independently of how
+    /// many regions exist.
+    pub instructions_compiled: u64,
+    /// Calls that entered a compiled region and came back. `side_exits + region_calls` is the
+    /// work-splitting: a run that ends in a side exit is a run whose access the module could not
+    /// serve, and the guest pays a trip back into the host for it.
+    pub region_calls: usize,
+    /// Distinct (instruction, page) pairs a side exit came from — the sites the compiled code keeps
+    /// handing back to the host. Capped; [`WasmBackend::side_exit_sites`] lists them by count.
+    pub side_exit_sites: usize,
 }
 
 /// The index into [`WasmCounters::blocks_rejected`] for each refusal reason.
@@ -200,6 +353,44 @@ struct Region {
     blocks: Vec<u32>,
     /// Which parts of the guest state this region actually moves through the state area.
     sync: StateSync,
+    /// How many calls this region has served, and how many of them ended in a side exit.
+    calls: u32,
+    side_exits: u32,
+    /// Guest instructions those calls retired, as the module charged them.
+    executed: u64,
+    /// Clock stamp of the most recent call, for the lazy LRU eviction order.
+    last_used: u64,
+}
+
+/// Calls a region must serve before its observed cost may retire it.
+const DEMOTE_MIN_CALLS: u32 = 4;
+/// Instruction-equivalents one compiled region call costs even without leaving the module: the
+/// state sync, the wasm call and the driver roundtrip against the interpreter work it replaces.
+const DEMOTE_CALL_COST: u64 = 8;
+/// Instruction-equivalents one side exit costs: the host roundtrip and single-step interpretation
+/// of the access dwarf the handful of instructions the module may have retired before it. A
+/// region whose calls bounce out often has to retire well over this line per exit to stay.
+const DEMOTE_SIDE_EXIT_COST: u64 = 80;
+
+/// The hit count that opens each demand bucket: `0` is unused, the rest are the bucket floors.
+const DEMAND_FLOOR: [u16; DEMAND_BUCKETS] = [0, 1, 2, 3, 4, 8, 16, 32, 64, 256, 1024, 4096];
+
+/// The bucket a hit count falls in, `DEMAND_BUCKETS`-bounded so the bar can be read from counts.
+fn demand_bucket(hits: u16) -> usize {
+    match hits {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4..=7 => 4,
+        8..=15 => 5,
+        16..=31 => 6,
+        32..=63 => 7,
+        64..=255 => 8,
+        256..=1023 => 9,
+        1024..=4095 => 10,
+        _ => 11,
+    }
 }
 
 /// A module the host is compiling in the background, with what the region will need when it lands.
@@ -249,29 +440,76 @@ fn sync_for(blocks: &[BasicBlock]) -> StateSync {
 pub struct WasmBackend {
     runtime: Box<dyn WasmRuntime>,
     layout: WasmLayout,
-    regions: HashMap<(u32, bool), Region>,
-    /// Insertion order, for deterministic eviction.
+    regions: KeyMap<Region>,
+    /// Entries of live regions, in no particular order: eviction scans each region's `last_used`
+    /// stamp to pick the oldest victim. A call only updates that stamp, so the hit path never
+    /// maintains a queue; the scan runs only when a full cache takes a new region.
     order: VecDeque<(u32, bool)>,
+    /// Monotonic-ish stamp for the LRU order.
+    clock: u64,
     /// Emitted modules by content hash, so a recompile after invalidation skips the emitter.
     modules: HashMap<u64, Vec<u8>>,
     modules_order: VecDeque<u64>,
-    /// Entries the emitter refused, so a refused block is not re-translated and re-emitted on
-    /// every call. A guest stuck on a refused instruction would otherwise pay a full translation
-    /// per step, and the rejection counters would climb without anything new being learned.
-    /// [`Self::invalidate`] clears it, because the guest's own code may have changed.
-    refused: HashSet<(u32, bool)>,
+    /// Entries that are not a live region, by why: `REFUSED`, `STALLED`, `PENDING`, or
+    /// `UNPROFITABLE`.
+    ///
+    /// One map so the fallback driver's "can this entry run compiled?" test is a single lookup.
+    /// A refused block is never re-translated and re-emitted on every call; a stalled one was
+    /// turned away while the ticket queue was full and is retried once a slot frees up; a pending
+    /// one already has a background compile in `pending` and is interpreted until it lands; an
+    /// unprofitable one had a region that mostly side-exited with little work.
+    marks: KeyMap<u8>,
+    /// How many entries currently carry the `REFUSED` mark (a subset of `marks`).
+    refused_len: usize,
+    /// How many entries currently carry the `STALLED` mark (a subset of `marks`).
+    stalled_len: usize,
+    /// How many entries currently carry the `UNPROFITABLE` mark (a subset of `marks`).
+    unprofitable_len: usize,
     /// Modules the host is compiling in the background, by entry. While a ticket is here the entry
     /// is interpreted; a later call polls the ticket and installs the region.
-    pending: HashMap<(u32, bool), PendingCompile>,
+    pending: KeyMap<PendingCompile>,
     counters: WasmCounters,
     /// The region the most recent call entered, so a host can flush guest RAM back out.
     last: Option<(u32, bool)>,
     options: BatchOptions,
     max_regions: usize,
     max_modules: usize,
+    /// Upper bound on the blocks one region may hold, as set by
+    /// [`Self::set_max_region_blocks`]. One compiles a single block per module: the smallest unit
+    /// whose compile cost and side exits stay attributable to that block alone.
+    max_blocks: usize,
+    /// Bumped whenever the set of cached region entries changes (install, evict, retire, drop), so
+    /// a host can cache [`Self::region_entries`] without asking for it on every lookup.
+    region_version: u64,
     /// Whether the host declared one live memory shared by every instance
     /// ([`super::WasmRuntime::shared_memory`]), read once in [`WasmBackend::new`].
     shared: bool,
+    /// When a region the guest has not entered before may be compiled.
+    policy: CompilePolicy,
+    /// How many times each entry has asked for one, saturating at 65535.
+    ///
+    /// Only maintained under [`CompilePolicy::Demand`], where it is the ranking: a frame can afford
+    /// a handful of regions while the guest walks thousands of entries, so the entries that get the
+    /// slots are the ones asking most — and asking is exactly being interpreted.
+    demands: KeyMap<u16>,
+    /// How many entries sit at each hit count ([`DEMAND_BUCKETS`]), so the bar is a percentile
+    /// without keeping the counts sorted.
+    demand_buckets: [u32; DEMAND_BUCKETS],
+    /// The hit count an entry needs to be worth a compile slot under [`CompilePolicy::Demand`].
+    demand_bar: u16,
+    /// Lower bound for [`Self::demand_bar`]; 2 unless a host raised it.
+    demand_min_hits: u16,
+    /// Hits counted since the bar was last recomputed. The recompute is amortised, never per hit.
+    demand_since_bar: u32,
+    /// How large the top slice of the demand distribution is, as a denominator: one region in
+    /// `demand_share` is worth compiling. [`Self::set_demand_share`] changes it.
+    demand_share: usize,
+    /// Where the compiled code keeps handing control back, by (instruction, page), with counts.
+    ///
+    /// Bounded like the other diagnostics: this is a hot-spot list, not a log. What it answers is
+    /// "which address does the module refuse to serve", which is the difference between a layout
+    /// that needs another window and code that should not be compiled at all.
+    side_exit_hot: HashMap<(u32, u32), u32>,
 }
 
 /// The blocks a region entered at `(entry_pc, thumb)` holds, in slot order.
@@ -286,12 +524,22 @@ pub struct WasmBackend {
 /// Exposed because a test (or a host diagnosing a miscompile) has to be able to reproduce the same
 /// block set the backend would compile, without duplicating the successor rules.
 pub fn plan_region<M: Memory>(entry_pc: u32, thumb: bool, memory: &mut M) -> Vec<BasicBlock> {
+    plan_region_with_limit(entry_pc, thumb, memory, MAX_REGION_BLOCKS)
+}
+
+/// [`plan_region`] with an explicit block limit; the backend passes its configured granularity.
+fn plan_region_with_limit<M: Memory>(
+    entry_pc: u32,
+    thumb: bool,
+    memory: &mut M,
+    max_blocks: usize,
+) -> Vec<BasicBlock> {
     let mut blocks: Vec<BasicBlock> = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
     let mut queue: VecDeque<u32> = VecDeque::new();
     queue.push_back(entry_pc);
     while let Some(pc) = queue.pop_front() {
-        if seen.contains(&pc) || blocks.len() >= MAX_REGION_BLOCKS {
+        if seen.contains(&pc) || blocks.len() >= max_blocks {
             continue;
         }
         if pc.wrapping_sub(entry_pc) >= MAX_REGION_SPAN {
@@ -319,19 +567,172 @@ impl WasmBackend {
         Self {
             runtime,
             layout,
-            regions: HashMap::new(),
+            regions: KeyMap::default(),
             order: VecDeque::new(),
+            clock: 0,
             modules: HashMap::new(),
             modules_order: VecDeque::new(),
-            refused: HashSet::new(),
-            pending: HashMap::new(),
+            marks: KeyMap::default(),
+            refused_len: 0,
+            stalled_len: 0,
+            unprofitable_len: 0,
+            pending: KeyMap::default(),
             counters: WasmCounters::default(),
             last: None,
             options: BatchOptions::default(),
             max_regions: MAX_CACHED_REGIONS,
             max_modules: MAX_CACHED_MODULES,
+            max_blocks: MAX_REGION_BLOCKS,
+            region_version: 0,
             shared,
+            policy: CompilePolicy::default(),
+            demands: KeyMap::default(),
+            demand_buckets: [0; DEMAND_BUCKETS],
+            demand_bar: 2,
+            demand_min_hits: 2,
+            demand_since_bar: 0,
+            demand_share: DEFAULT_DEMAND_SHARE,
+            side_exit_hot: HashMap::new(),
         }
+    }
+
+    /// The sites the compiled code hands control back from, hottest first.
+    ///
+    /// Each entry is `(instruction PC, guest page, count)`. A page that repeats here is either a
+    /// window the layout does not declare — the module cannot serve it, so every access to it costs
+    /// a trip into the host — or a fault the guest is genuinely making. The counts tell them apart:
+    /// a device register polls, a genuine fault does not.
+    pub fn side_exit_sites(&self) -> Vec<(u32, u32, u32)> {
+        let mut sites: Vec<(u32, u32, u32)> = self
+            .side_exit_hot
+            .iter()
+            .map(|((pc, page), count)| (*pc, *page, *count))
+            .collect();
+        sites.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        sites
+    }
+
+    /// Records one side exit against the instruction and page it came from.
+    ///
+    /// Kept as a free-standing field update rather than a `&mut self` method: the caller is inside a
+    /// match that still holds the region's instance, and the borrow checker is right to object.
+    fn record_site(map: &mut HashMap<(u32, u32), u32>, pc: u32, addr: u32) {
+        let key = (pc, addr >> 12);
+        let known = map.contains_key(&key);
+        if !known && map.len() >= MAX_SIDE_EXIT_SITES {
+            // Saturated: this is a hot-spot report, and the sites already in it are the ones worth
+            // reading. Dropping a newcomer costs nothing but its absence.
+            return;
+        }
+        let count = map.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Sets when a region the guest has not entered before may be compiled.
+    ///
+    /// Switching policy forgets the demand counts: a count gathered under one policy says nothing
+    /// about the other, and keeping it would let the previous run's history decide the next one's
+    /// first compiles.
+    pub fn set_compile_policy(&mut self, policy: CompilePolicy) {
+        if self.policy == policy {
+            return;
+        }
+        self.policy = policy;
+        self.forget_demands();
+    }
+
+    /// The policy in force; [`CompilePolicy::OnEntry`] until a host asks otherwise.
+    pub fn compile_policy(&self) -> CompilePolicy {
+        self.policy
+    }
+
+    /// Sets how large a top slice of the demand distribution is worth compiling, as a denominator:
+    /// one region in `share` entries.
+    ///
+    /// The frame's compile capacity is measured in regions and the guest's code in thousands of
+    /// entries, so the interesting question is not "how many hits is hot" but "how thin is the top
+    /// slice". A denominator keeps that independent of the guest's code size: `32` means the
+    /// hottest 3%.
+    pub fn set_demand_share(&mut self, share: usize) {
+        self.demand_share = share.max(1);
+        self.refresh_demand_bar();
+    }
+
+    /// Floor for [`Self::demand_bar`]: an entry must be requested at least this many times before
+    /// [`CompilePolicy::Demand`] spends a slot on it.
+    ///
+    /// The default (2) is the measured percentile alone. A browser whose module compile costs
+    /// milliseconds can raise it so a frame only compiles entries that have already proven they
+    /// will be called again and again.
+    pub fn set_demand_min_hits(&mut self, hits: u16) {
+        self.demand_min_hits = hits.max(2);
+        self.refresh_demand_bar();
+    }
+
+    /// The hit count an entry currently needs to be worth a compile slot.
+    pub fn demand_bar(&self) -> u16 {
+        self.demand_bar
+    }
+
+    /// Counts one request for `key` and answers its new hit count.
+    fn count_demand(&mut self, key: (u32, bool)) -> u16 {
+        let entry = self.demands.entry(key).or_insert(0);
+        let before = *entry;
+        let after = before.saturating_add(1);
+        *entry = after;
+        if after > before {
+            if before > 0 {
+                self.demand_buckets[demand_bucket(before)] -= 1;
+            }
+            self.demand_buckets[demand_bucket(after)] += 1;
+        }
+        if self.demands.len() > MAX_TRACKED_DEMANDS {
+            // Bounded like `refused`. Forgetting is safe: every entry simply starts its history
+            // again, and an entry that is genuinely hot re-earns its count within a few calls.
+            self.forget_demands();
+            return 1;
+        }
+        self.demand_since_bar += 1;
+        if self.demand_since_bar >= DEMAND_REFRESH {
+            self.refresh_demand_bar();
+        }
+        after
+    }
+
+    /// Recomputes the bar from the demand distribution.
+    ///
+    /// Walking the buckets from the hottest down and stopping once `demands / demand_share`
+    /// entries have been passed gives the count at that percentile without a sort. The floor of two
+    /// is deliberate: an entry the guest passed once is cheaper interpreted than compiled, and
+    /// compiling it is what [`CompilePolicy::OnEntry`] already does for hosts that want that.
+    fn refresh_demand_bar(&mut self) {
+        self.demand_since_bar = 0;
+        let tracked: u32 = self.demand_buckets.iter().sum();
+        if tracked == 0 {
+            // Nothing has asked yet: the floor is the only thing that can be said, and it says
+            // "interpret it twice before spending a slot on it".
+            self.demand_bar = self.demand_min_hits;
+            return;
+        }
+        let target = (tracked as usize / self.demand_share).max(1) as u32;
+        let mut seen = 0;
+        let mut bar = DEMAND_FLOOR[DEMAND_BUCKETS - 1];
+        for index in (1..DEMAND_BUCKETS).rev() {
+            seen += self.demand_buckets[index];
+            if seen >= target {
+                bar = DEMAND_FLOOR[index];
+                break;
+            }
+        }
+        self.demand_bar = bar.max(self.demand_min_hits);
+    }
+
+    /// Drops every demand count and starts the distribution over.
+    fn forget_demands(&mut self) {
+        self.demands.clear();
+        self.demand_buckets = [0; DEMAND_BUCKETS];
+        self.demand_bar = self.demand_min_hits;
+        self.demand_since_bar = 0;
     }
 
     /// Whether the host declared one memory shared by every instance.
@@ -378,7 +779,11 @@ impl WasmBackend {
 
     /// The running totals.
     pub fn counters(&self) -> WasmCounters {
-        self.counters
+        WasmCounters {
+            demands_tracked: self.demands.len(),
+            side_exit_sites: self.side_exit_hot.len(),
+            ..self.counters
+        }
     }
 
     /// How many regions are cached.
@@ -445,10 +850,46 @@ impl WasmBackend {
         self.regions.get(&(pc, thumb)).map(|r| r.blocks.as_slice())
     }
 
+    /// `(pc, thumb)` of every cached region entry.
+    ///
+    /// A host with its own faster interpreter uses this to decide where to hand control back to
+    /// the compiled backend while it serves fallback blocks itself
+    /// ([`crate::Cpu::set_wasm_handback`]).
+    pub fn region_entries(&self) -> Vec<(u32, bool)> {
+        self.regions.keys().copied().collect()
+    }
+
+    /// Version of the cached-region entry set; changes on every install, eviction, retirement and
+    /// invalidation.
+    ///
+    /// A host polling [`Self::region_entries`] compares this first so it only rebuilds its lookup
+    /// table when an entry actually changed.
+    pub fn region_version(&self) -> u64 {
+        self.region_version
+    }
+
+    /// Sets how many blocks one region may group, from `1` (one module per basic block) up to
+    /// [`MAX_REGION_BLOCKS`].
+    ///
+    /// The region is the compile unit: a smaller granularity keeps a hot block's module small and
+    /// its compile, sync and side-exit statistics attributable to that block alone, at the cost of
+    /// a host roundtrip when control falls from one block to the next.
+    pub fn set_max_region_blocks(&mut self, blocks: usize) {
+        self.max_blocks = blocks.clamp(1, MAX_CONFIGURED_REGION_BLOCKS);
+    }
+
+    /// The current block limit for one region ([`Self::set_max_region_blocks`]).
+    pub fn max_region_blocks(&self) -> usize {
+        self.max_blocks
+    }
+
     /// Caps the region and module caches, for tests that want to see eviction.
     pub fn set_cache_limits(&mut self, regions: usize, modules: usize) {
         self.max_regions = regions.max(1);
         self.max_modules = modules.max(1);
+        // The bar is a percentile of the demand distribution, and the slice it serves is derived
+        // from the cache size, so a new limit is a new bar.
+        self.refresh_demand_bar();
     }
 
     /// Drops every compiled region, keeping the emitted-module cache.
@@ -466,7 +907,86 @@ impl WasmBackend {
         }
         self.regions.clear();
         self.order.clear();
-        self.refused.clear();
+        self.region_version = self.region_version.wrapping_add(1);
+        self.marks.clear();
+        self.refused_len = 0;
+        self.stalled_len = 0;
+        self.unprofitable_len = 0;
+        self.forget_demands();
+    }
+
+    /// Marks `key` as refused, dropping the refusal record first when its bound is reached.
+    ///
+    /// Bounded like a cache, not grown forever: a guest that walks a long run of addresses the
+    /// emitter refuses should not leak. Clearing on the limit is safe — the next attempt at a
+    /// remembered address simply translates again.
+    fn mark_refused(&mut self, key: (u32, bool)) {
+        if self.refused_len >= self.max_regions.saturating_mul(4).max(16) {
+            self.clear_refused();
+        }
+        let mark = self.marks.entry(key).or_insert(0);
+        if *mark & REFUSED == 0 {
+            *mark |= REFUSED;
+            self.refused_len += 1;
+        }
+    }
+
+    fn clear_refused(&mut self) {
+        self.marks.retain(|_, mark| {
+            *mark &= !REFUSED;
+            *mark != 0
+        });
+        self.refused_len = 0;
+    }
+
+    /// Marks `key` as stalled, bounding the record the same way [`Self::mark_refused`] does.
+    fn mark_stalled(&mut self, key: (u32, bool)) {
+        if self.stalled_len >= self.max_regions.saturating_mul(4).max(16) {
+            self.clear_stalled();
+        }
+        let mark = self.marks.entry(key).or_insert(0);
+        if *mark & STALLED == 0 {
+            *mark |= STALLED;
+            self.stalled_len += 1;
+        }
+    }
+
+    fn clear_stalled(&mut self) {
+        self.marks.retain(|_, mark| {
+            *mark &= !STALLED;
+            *mark != 0
+        });
+        self.stalled_len = 0;
+    }
+
+    /// Marks `key` as unprofitable, bounding the record like [`Self::mark_refused`] does.
+    fn mark_unprofitable(&mut self, key: (u32, bool)) {
+        if self.unprofitable_len >= self.max_regions.saturating_mul(4).max(16) {
+            self.marks.retain(|_, mark| {
+                *mark &= !UNPROFITABLE;
+                *mark != 0
+            });
+            self.unprofitable_len = 0;
+        }
+        let mark = self.marks.entry(key).or_insert(0);
+        if *mark & UNPROFITABLE == 0 {
+            *mark |= UNPROFITABLE;
+            self.unprofitable_len += 1;
+        }
+    }
+
+    fn mark_pending(&mut self, key: (u32, bool)) {
+        *self.marks.entry(key).or_insert(0) |= PENDING;
+    }
+
+    /// Clears the pending mark for `key`, dropping the mark if no other reason holds it.
+    fn unmark_pending(&mut self, key: (u32, bool)) {
+        if let Some(mark) = self.marks.get_mut(&key) {
+            *mark &= !PENDING;
+            if *mark == 0 {
+                self.marks.remove(&key);
+            }
+        }
     }
 
     /// Compiles (or looks up) the region entered at `(pc, thumb)`.
@@ -478,21 +998,33 @@ impl WasmBackend {
         if self.regions.contains_key(&key) {
             return Some(());
         }
-        if self.refused.contains(&key) {
+        if self.marks.contains_key(&key) {
+            // Refused, already compiling in the background, or turned away while the queue was
+            // full: all three mean "interpret this entry for now" with nothing new to translate.
             return None;
         }
-        if self.pending.contains_key(&key) {
-            // Already compiling in the background; the caller interprets until it lands.
-            return None;
-        }
-        let Some((blocks, module)) = self.emit_region(pc, thumb, memory) else {
-            // Bounded like a cache, not grown forever: a guest that walks a long run of addresses
-            // the emitter refuses should not leak. Clearing on the limit is safe — the next attempt
-            // at a remembered address simply translates again.
-            if self.refused.len() >= self.max_regions.saturating_mul(4).max(16) {
-                self.refused.clear();
+        if self.policy == CompilePolicy::Demand {
+            // Demand is counted for every entry, including the ones that go on to compile: the
+            // ranking has to be fed by the entries that lose, or it would never see them.
+            let hits = self.count_demand(key);
+            if hits < self.demand_bar {
+                self.counters.regions_cold += 1;
+                return None;
             }
-            self.refused.insert(key);
+            self.counters.regions_hot += 1;
+        }
+        self.compile_region(pc, thumb, memory)
+    }
+
+    /// Emits, queues and installs a region the entry test has already accepted.
+    ///
+    /// Shared by [`Self::region_for`] and the hot path [`Self::run_with_quota`]: the latter has
+    /// already answered "region cached? blocked? hot enough?" so it avoids repeating the lookups
+    /// and the demand count per interpreted block.
+    fn compile_region<M: Memory>(&mut self, pc: u32, thumb: bool, memory: &mut M) -> Option<()> {
+        let key = (pc, thumb);
+        let Some((blocks, module)) = self.emit_region(pc, thumb, memory) else {
+            self.mark_refused(key);
             return None;
         };
         let layout = self.layout;
@@ -500,19 +1032,29 @@ impl WasmBackend {
         let sync = sync_for(&blocks);
         // A host that compiles in the background takes the module now and answers through
         // `poll_instantiate`; this call — and every call until it lands — interprets the entry.
-        if self.pending.len() < self.max_regions {
-            if let Some(ticket) = self.runtime.begin_instantiate(&module, &layout) {
-                self.pending.insert(
-                    key,
-                    PendingCompile {
-                        ticket,
-                        blocks: block_pcs,
-                        sync,
-                    },
-                );
-                self.counters.regions_queued += 1;
-                return None;
-            }
+        if self.pending.len() < self.max_regions
+            && let Some(ticket) = self.runtime.begin_instantiate(&module, &layout)
+        {
+            self.pending.insert(
+                key,
+                PendingCompile {
+                    ticket,
+                    blocks: block_pcs,
+                    sync,
+                },
+            );
+            self.mark_pending(key);
+            self.counters.regions_queued += 1;
+            return None;
+        }
+        // No ticket, and a host that cannot compile on this thread must not be asked to: a
+        // browser's synchronous compile is what turns one new region into a dropped frame, and
+        // the queue being full is the *normal* state during a long turn there, not an emergency.
+        // Interpret the entry and remember it, so the next call with a free slot queues it.
+        if !self.runtime.sync_instantiate_allowed() {
+            self.counters.regions_stalled += 1;
+            self.mark_stalled(key);
+            return None;
         }
         let instance = match self.runtime.instantiate(&module, &layout) {
             Ok(instance) => instance,
@@ -525,7 +1067,12 @@ impl WasmBackend {
         Some(())
     }
 
-    /// Installs a finished region, evicting the oldest when the cache is full.
+    /// Installs a finished region, evicting the least recently used one when the cache is full.
+    ///
+    /// The eviction policy is LRU: every call stamps `Region::last_used`, and a full cache scans
+    /// the live regions for the smallest stamp. Under strict FIFO a working set above the cache
+    /// limit evicted hot regions in arrival order and paid a recompile for each; scanning only on
+    /// eviction keeps the per-call cost at one store.
     fn install_region(
         &mut self,
         key: (u32, bool),
@@ -535,17 +1082,11 @@ impl WasmBackend {
         sync: StateSync,
     ) {
         // Evict before inserting, so the cache never exceeds its limit even for one call.
-        while self.regions.len() >= self.max_regions {
-            match self.order.pop_front() {
-                Some(old) => {
-                    self.regions.remove(&old);
-                    self.counters.regions_evicted += 1;
-                }
-                None => break,
-            }
-        }
+        while self.regions.len() >= self.max_regions && self.evict_oldest() {}
         self.counters.regions_compiled += 1;
         self.counters.blocks_compiled += blocks.len();
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
         self.order.push_back(key);
         self.regions.insert(
             key,
@@ -554,16 +1095,56 @@ impl WasmBackend {
                 entry_pc,
                 blocks,
                 sync,
+                calls: 0,
+                side_exits: 0,
+                executed: 0,
+                last_used: stamp,
             },
         );
+        self.region_version = self.region_version.wrapping_add(1);
+    }
+
+    /// Removes the least recently used live region, dropping queue entries whose region was
+    /// already retired or invalidated. Returns `false` when no live region remains to evict.
+    fn evict_oldest(&mut self) -> bool {
+        let mut live = VecDeque::with_capacity(self.order.len());
+        let mut victim = None;
+        let mut oldest = u64::MAX;
+        for key in self.order.drain(..) {
+            let Some(region) = self.regions.get(&key) else {
+                continue;
+            };
+            if region.last_used <= oldest {
+                oldest = region.last_used;
+                victim = Some(key);
+            }
+            live.push_back(key);
+        }
+        self.order = live;
+        let Some(victim) = victim else {
+            return false;
+        };
+        self.order.retain(|&key| key != victim);
+        self.regions.remove(&victim);
+        self.counters.regions_evicted += 1;
+        true
     }
 
     /// Collects background compilations that have finished.
     ///
-    /// Called at the top of [`Self::run`], so the completion is observed on the next call rather
-    /// than mid-call: a host's compiler finishes between turns (a browser resolves the compile
-    /// promise between tasks), and the driver keeps interpreting in the meantime.
-    fn poll_pending(&mut self) {
+    /// Called once at the top of [`crate::Cpu::run_wasm`], not on every [`Self::run`] call: a host's
+    /// compiler finishes between turns (a browser resolves the compile promise between tasks), and
+    /// within one synchronous turn nothing can land. Polling per region call crossed the host
+    /// boundary once per pending module for every interpreted block in a burst, which cost far more
+    /// than the interpreted work itself.
+    pub(crate) fn poll_pending(&mut self) {
+        // A slot is free again — or the limits were raised — so entries turned away while the
+        // queue was full may be retried. Clearing costs one pass over a bounded set and only
+        // happens on the transition, which is what keeps a stalled guest from translating the
+        // same region on every interpreted block.
+        if self.stalled_len > 0 && self.pending.len() < self.max_regions {
+            self.clear_stalled();
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -577,6 +1158,7 @@ impl WasmBackend {
                 Compiled::Pending => {}
                 Compiled::Ready(instance) => {
                     if let Some(pending) = self.pending.remove(&key) {
+                        self.unmark_pending(key);
                         self.counters.regions_async_ready += 1;
                         self.install_region(key, key.0, instance, pending.blocks, pending.sync);
                     }
@@ -585,11 +1167,9 @@ impl WasmBackend {
                     // The engine rejected the module; retrying would fail the same way, so treat
                     // the entry as refused and let the interpreter serve it.
                     self.pending.remove(&key);
+                    self.unmark_pending(key);
                     self.counters.engine_traps += 1;
-                    if self.refused.len() >= self.max_regions.saturating_mul(4).max(16) {
-                        self.refused.clear();
-                    }
-                    self.refused.insert(key);
+                    self.mark_refused(key);
                 }
             }
         }
@@ -597,17 +1177,18 @@ impl WasmBackend {
 
     /// Translates the region's blocks and emits their module.
     ///
-    /// The block set is **dense** in the dispatcher's slot space: a missing slot inside the span
-    /// would make `br_table` fall through into the next arm's block, so a gap truncates the region
-    /// there instead, and the tail is trimmed until the emitter accepts the whole prefix. A block
-    /// the emitter refuses is therefore never part of a region — it is interpreted instead.
+    /// Blocks need not occupy consecutive dispatcher slots: a missing slot's arm leaves the module
+    /// (through the dispatcher's EXIT label) with `RET` unchanged, so a branch or return to an
+    /// address inside the span that starts no block just hands that PC back to the driver. The tail
+    /// is trimmed until the emitter accepts the whole prefix: a block the emitter refuses is
+    /// therefore never part of a region — it is interpreted instead.
     fn emit_region<M: Memory>(
         &mut self,
         entry_pc: u32,
         thumb: bool,
         memory: &mut M,
     ) -> Option<(Vec<BasicBlock>, Vec<u8>)> {
-        let mut blocks = plan_region(entry_pc, thumb, memory);
+        let mut blocks = plan_region_with_limit(entry_pc, thumb, memory, self.max_blocks);
         // A block is only usable in a region if every operation can name the instruction it came
         // from — otherwise a side exit inside it could not be reported exactly. `translate` always
         // keeps the two in step, so this guards a future derivation that forgets: it turns a short
@@ -636,36 +1217,17 @@ impl WasmBackend {
             return None;
         }
         blocks.sort_by_key(|block| block.start_pc);
-        // A region is indexed by address, and the dispatcher derives its shift from the block
-        // starts: ARM blocks are 4 bytes apart, Thumb ones may be 2. The prefix is rebuilt from
-        // scratch after every truncation because the shift itself depends on which blocks are in
-        // the set — dropping the one block that stepped by two can turn a 2-shift region into a
-        // 4-shift one, and "dense" has to mean the same thing here as in the generated `br_table`.
+        // Retry shorter prefixes when the emitter refuses a shape: a refused block is never part
+        // of a region, it is interpreted one instruction at a time.
         let mut keep = blocks.len();
         while keep > 0 {
             let candidates = &blocks[..keep];
-            let shift = super::slot_shift(candidates, entry_pc);
-            let mut dense_len = 0usize;
-            for block in candidates {
-                if block.start_pc.wrapping_sub(entry_pc) >> shift != dense_len as u32 {
-                    break;
-                }
-                dense_len += 1;
-            }
-            if dense_len == 0 {
-                // The entry is always slot 0, so this is unreachable; shrinking keeps the loop
-                // honest instead of spinning if that ever stops being true.
-                keep -= 1;
-                continue;
-            }
-            let dense = &candidates[..dense_len];
-            match compile_batch_inline_with_layout(dense, entry_pc, self.options, &self.layout) {
-                Ok(module) => return Some((dense.to_vec(), self.cached_module(module))),
+            match compile_batch_inline_with_layout(candidates, entry_pc, self.options, &self.layout)
+            {
+                Ok(module) => return Some((candidates.to_vec(), self.cached_module(module))),
                 Err(reason) => {
                     self.counters.blocks_rejected[rejection_index(reason.0)] += 1;
-                    // Drop the last block of the prefix and everything after it: a refused block is
-                    // never part of a region, it is interpreted one instruction at a time.
-                    keep = dense_len - 1;
+                    keep -= 1;
                 }
             }
         }
@@ -697,16 +1259,42 @@ impl WasmBackend {
         module
     }
 
+    /// Whether `(pc, thumb)` is remembered as something other than a live region.
+    ///
+    /// A refused entry can never compile, a pending one is already compiling in the background,
+    /// and a stalled one was turned away while the ticket queue was full. All three answer a
+    /// call without starting work. The two maps are usually empty — the common state during a
+    /// frame is "no region yet, quota spent" — so their emptiness is tested before hashing the
+    /// key: this runs once per interpreted block.
+    fn blocked(&self, key: (u32, bool)) -> bool {
+        self.marks.contains_key(&key)
+    }
+
+    /// Whether an entry with no cached region could be compiled right now, ignoring the region
+    /// cache. [`Self::needs_compilation`] adds the cache check in front.
+    fn wants_compilation(&self, key: (u32, bool)) -> bool {
+        if self.blocked(key) {
+            return false;
+        }
+        match self.policy {
+            CompilePolicy::OnEntry => true,
+            // A cold entry asks for nothing: measuring it here is what keeps the host's quota for
+            // the entries that will actually get it.
+            CompilePolicy::Demand => {
+                self.demands.get(&key).copied().unwrap_or(0) >= self.demand_bar
+            }
+        }
+    }
+
     /// Whether running `(pc, thumb)` right now would have to compile a new region.
     ///
     /// An entry already in the cache costs nothing. One already refused, skipped as unprofitable,
-    /// or already being compiled in the background will not start new work, so it must not spend
-    /// the host's compile quota either.
+    /// already being compiled in the background, waiting for a free ticket slot, or — under
+    /// [`CompilePolicy::Demand`] — still too cold to be worth a slot will not start new work, so it
+    /// must not spend the host's compile quota either.
     pub fn needs_compilation(&self, pc: u32, thumb: bool) -> bool {
         let key = (pc, thumb);
-        !self.regions.contains_key(&key)
-            && !self.refused.contains(&key)
-            && !self.pending.contains_key(&key)
+        !self.regions.contains_key(&key) && self.wants_compilation(key)
     }
 
     /// Runs one call into the region entered at the guest's current PC.
@@ -730,15 +1318,52 @@ impl WasmBackend {
         budget: u64,
         may_compile: bool,
     ) -> Option<WasmRun> {
-        // Background compilations land between calls; collect them before deciding anything.
-        self.poll_pending();
+        self.run_with_quota(state, memory, budget, || may_compile)
+    }
+
+    /// [`Self::run`] with the compile quota as a callback, asked only when the entry actually
+    /// wants a new region.
+    ///
+    /// The driver calls this once per interpreted block, so "does this entry need compiling" is
+    /// tested once here instead of once in the driver and again inside the call. On a guest whose
+    /// working set is much larger than a frame's compile quota — every block is deferred — that
+    /// duplicate lookup was the fallback interpreter's dominant overhead.
+    pub(crate) fn run_with_quota<M: Memory>(
+        &mut self,
+        state: &mut ArmState,
+        memory: &mut M,
+        budget: u64,
+        mut take_budget: impl FnMut() -> bool,
+    ) -> Option<WasmRun> {
+        // The caller (or [`crate::Cpu::run_wasm`]) polls finished compilations once per turn;
+        // polling here would repeat across every region call inside a synchronous turn.
         let pc = state.pc();
         let thumb = state.thumb();
-        if !may_compile && self.needs_compilation(pc, thumb) {
-            self.counters.regions_deferred += 1;
-            return None;
+        let key = (pc, thumb);
+        if !self.regions.contains_key(&key) {
+            if self.marks.contains_key(&key) {
+                // Refused, pending, stalled or retired: interpret this entry for now.
+                return None;
+            }
+            if self.policy == CompilePolicy::Demand {
+                // Count every request, including the ones that lose, so the bar sees the
+                // distribution; then the hot path asks the quota once instead of once here and
+                // once again inside `region_for`.
+                let hits = self.count_demand(key);
+                if hits < self.demand_bar {
+                    self.counters.regions_cold += 1;
+                    return None;
+                }
+                self.counters.regions_hot += 1;
+            }
+            if !take_budget() {
+                // The entry would compile now, but the turn's quota is spent: count the deferral
+                // and let the caller interpret.
+                self.counters.regions_deferred += 1;
+                return None;
+            }
+            self.compile_region(pc, thumb, memory)?;
         }
-        self.region_for(pc, thumb, memory)?;
         let region = self.regions.get(&(pc, thumb))?;
         let entry = region.entry_pc;
         // A region is only enterable at its own entry: the dispatcher's table starts there.
@@ -755,13 +1380,21 @@ impl WasmBackend {
         self.counters.state_sync_words += synced;
         let result = instance.run(pc, budget);
         let mut executed = 0u64;
+        let mut ran = false;
+        let mut side_exit = false;
         let stop = match result {
             Ok(returned_pc) => {
+                ran = true;
                 self.counters.state_sync_words += desync(instance, &layout, state, sync);
                 // The module charges a whole block before running it, so the remainder can be
                 // negative: the overshoot is one block, the same policy the x64 backend uses.
                 let remaining = instance.read_word(layout.budget_addr()).unwrap_or(0) as i32;
                 executed = (i64::from(budget) - i64::from(remaining)).max(0) as u64;
+                // What translation actually bought: this call ran inside a module, and the module
+                // says how much guest work it charged for. `steps` minus this is the interpreted
+                // share, which is the only honest denominator for "is the JIT worth it".
+                self.counters.instructions_compiled += executed;
+                self.counters.region_calls += 1;
                 // A raise comes first: `SVC`/`BKPT` is a terminator, so the block cannot also have
                 // left through a side exit, and the marker is the more specific answer.
                 if let Some((breakpoint, imm)) = layout.read_exception(instance) {
@@ -780,9 +1413,11 @@ impl WasmBackend {
                         Some(exit) => {
                             // The PC in the record is authoritative: the module spills it with the
                             // register file, so the two always describe the same instruction.
+                            side_exit = true;
                             state.set_pc(exit.pc);
                             state.materialize_lazy_flags();
                             self.counters.side_exits += 1;
+                            Self::record_site(&mut self.side_exit_hot, exit.pc, exit.addr);
                             WasmStop::SideExit(exit)
                         }
                         None => {
@@ -798,6 +1433,32 @@ impl WasmBackend {
                 WasmStop::EngineTrap
             }
         };
+        if ran {
+            let mut demote = false;
+            if let Some(region) = self.regions.get_mut(&key) {
+                region.calls = region.calls.saturating_add(1);
+                region.executed = region.executed.saturating_add(executed);
+                if side_exit {
+                    region.side_exits = region.side_exits.saturating_add(1);
+                }
+                self.clock = self.clock.wrapping_add(1);
+                region.last_used = self.clock;
+                // A region that spends most of its calls bouncing through the host for one access
+                // costs more than the compiled instructions it retired. Once enough calls have
+                // shown the cost model above is in the red, retire it and let the interpreter
+                // serve the entry; the next frames' compile quota goes to entries that keep
+                // control in the module.
+                let cost = u64::from(region.calls) * DEMOTE_CALL_COST
+                    + u64::from(region.side_exits) * DEMOTE_SIDE_EXIT_COST;
+                demote = region.calls >= DEMOTE_MIN_CALLS && region.executed < cost;
+            }
+            if demote {
+                self.regions.remove(&key);
+                self.mark_unprofitable(key);
+                self.counters.regions_demoted += 1;
+                self.region_version = self.region_version.wrapping_add(1);
+            }
+        }
         let pc = state.pc();
         Some(WasmRun { executed, pc, stop })
     }

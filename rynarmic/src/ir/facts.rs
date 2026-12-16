@@ -81,8 +81,8 @@ pub fn reads_reg(op: &IrOp, reg: u8) -> bool {
         // Load: a bit in the list is a **write** target; store: a bit in the list is a **read**,
         // since those registers' values have to be written out. Getting this asymmetry backwards
         // once meant that r0 in `stm {r0, r6, r8, r9}` did not count as a read, so the preceding
-        // `mov r0, #1` was judged dead and deleted, and the function's return value vanished — on
-        // a real host port, `AEEMod_Load` returned a garbage pointer.
+        // `mov r0, #1` was judged dead and deleted, and the function's return value vanished — a
+        // real host observed a garbage pointer where its caller expected a valid one.
         IrOp::LoadMultiple { base, .. } => *base == reg,
         IrOp::StoreMultiple { base, regs, .. } => *base == reg || regs & (1 << reg) != 0,
         IrOp::Jump { target } | IrOp::JumpExchange { target } => value_reads(target),
