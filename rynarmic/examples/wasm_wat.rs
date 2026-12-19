@@ -6,9 +6,12 @@
 //! `cargo run --example wasm_wat --features wasm-backend -- simd-defer:memcpy`
 
 #[cfg(feature = "wasm-backend")]
+#[path = "../tests/support/kernels.rs"]
+pub mod kernels;
+
+#[cfg(feature = "wasm-backend")]
 mod inner {
-    #[path = "../../tests/support/kernels.rs"]
-    pub mod kernels;
+    use super::kernels;
 
     use rynarmic::Memory;
     use rynarmic::backend::wasm::{

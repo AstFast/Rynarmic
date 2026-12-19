@@ -5,9 +5,12 @@
 //! `cargo run --example wasm_opcost --features wasm-backend`
 
 #[cfg(feature = "wasm-backend")]
+#[path = "../tests/support/kernels.rs"]
+pub mod kernels;
+
+#[cfg(feature = "wasm-backend")]
 mod inner {
-    #[path = "../../tests/support/kernels.rs"]
-    pub mod kernels;
+    use super::kernels;
 
     use rynarmic::Memory;
     use rynarmic::backend::wasm::{RAM_SIZE, compile_block};

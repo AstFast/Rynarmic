@@ -5,9 +5,12 @@
 //! `cargo run --example wasm_export --features wasm-backend -- memcpy ../tools/wasm-bench/real`
 
 #[cfg(feature = "wasm-backend")]
+#[path = "../tests/support/kernels.rs"]
+pub mod kernels;
+
+#[cfg(feature = "wasm-backend")]
 mod inner {
-    #[path = "../../tests/support/kernels.rs"]
-    pub mod kernels;
+    use super::kernels;
 
     use std::fs;
     use std::path::Path;

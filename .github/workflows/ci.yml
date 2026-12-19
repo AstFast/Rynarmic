@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, private/main, public/main]
+    branches: [main, master]
   pull_request:
 
 jobs:
@@ -55,7 +55,18 @@ jobs:
       - name: Install qemu-user
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static
+          # Newer Ubuntu (25.10+) ships qemu-user-static as a virtual package, so install it when
+          # it is still a real package and otherwise one of its providers. Whatever came in, make
+          # sure the static aarch64 emulator is on PATH under the name the cargo runner uses.
+          if ! sudo apt-get install -y qemu-user-static; then
+            sudo apt-get install -y qemu-user-binfmt-hwe || sudo apt-get install -y qemu-user-binfmt
+          fi
+          if ! command -v qemu-aarch64-static >/dev/null; then
+            bin=$(command -v qemu-aarch64 || ls /usr/bin/qemu-aarch64* 2>/dev/null | head -n 1)
+            test -n "$bin"
+            sudo ln -sf "$bin" /usr/bin/qemu-aarch64-static
+          fi
+          qemu-aarch64-static --version
 
       - name: Cache build artifacts
         uses: Swatinem/rust-cache@v2

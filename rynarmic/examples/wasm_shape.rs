@@ -6,9 +6,12 @@
 //! `cargo run --example wasm_shape --features wasm-backend`
 
 #[cfg(feature = "wasm-backend")]
+#[path = "../tests/support/kernels.rs"]
+pub mod kernels;
+
+#[cfg(feature = "wasm-backend")]
 mod inner {
-    #[path = "../../tests/support/kernels.rs"]
-    pub mod kernels;
+    use super::kernels;
 
     use std::collections::{BTreeMap, BTreeSet};
 

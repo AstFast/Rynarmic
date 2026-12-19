@@ -3510,7 +3510,10 @@ fn wasm_observe_counts_demand_and_compiles_without_running_guest_code() {
     let counters = cpu.wasm_backend().unwrap().counters();
     assert_eq!(counters.demands_tracked, 1, "{counters:?}");
     assert_eq!(cpu.wasm_backend().unwrap().region_count(), 0);
-    assert!(cpu.wasm_observe(CODE, false), "the floor hit compiles the entry");
+    assert!(
+        cpu.wasm_observe(CODE, false),
+        "the floor hit compiles the entry"
+    );
     assert_eq!(cpu.wasm_backend().unwrap().region_count(), 1);
     assert_eq!(cpu.state.r, before_r, "observe must not touch registers");
     assert_eq!(cpu.state.cpsr, before_cpsr, "observe must not touch CPSR");
