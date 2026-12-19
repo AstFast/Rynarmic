@@ -2593,14 +2593,19 @@ impl Emitter {
         f.instruction(&Instruction::I32Store(memarg(2)));
     }
 
-    /// Stores **every** register and the CPSR.
+    /// Stores the written registers plus the CPSR on the side-exit path.
     ///
-    /// The side-exit handler uses this instead of [`Self::epilogue`]: an access that leaves the
-    /// region may come before the block's first write to a register, and the host compares the
-    /// whole register file against what the interpreter leaves. `written` is an over-approximation
-    /// of the hot path, not a statement about which registers are meaningful mid-block.
+    /// The side-exit handler used to store every local, including registers the region never
+    /// touches — those locals were never loaded and hold zero, so the stores only clobbered slots
+    /// the state sync is meant to leave alone. What a side exit needs is every register that may
+    /// have been written by any block (entry values for the ones the fault beat to their write,
+    /// as the prologue loaded them), which is exactly `written`; the untouched slots keep what
+    /// `sync_in` put there, so the caller can read the whole register file back after a wide sync.
     fn spill_all(&self, f: &mut Function) {
         for r in 0..16u32 {
+            if self.written & (1 << r) == 0 {
+                continue;
+            }
             f.instruction(&Instruction::I32Const(self.layout.r_addr(r) as i32));
             f.instruction(&Instruction::LocalGet(r));
             f.instruction(&Instruction::I32Store(memarg(2)));

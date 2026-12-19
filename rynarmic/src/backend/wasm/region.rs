@@ -31,10 +31,12 @@
 //!   instruction, which is the only thing that reproduces the interpreter's partial effects;
 //! * the instruction budget is charged per whole block, so a call may overshoot the request by at
 //!   most one block — the same policy the x64 backend uses;
-//! * a call copies only the part of the guest state the region touches: the registers its blocks
-//!   load or write, `CPSR`, and `SPSR` only when the region contains an `MRS`/`MSR` that addresses
-//!   it. Handing the whole file over each way would cost sixteen registers on a call that may
-//!   execute a handful of instructions — see [`WasmCounters::state_sync_words`].
+//! * a call moves the guest state as an image of `ArmState` in one `write_bytes` each way plus the
+//!   three scratch words, rather than one host call per field: on an SVC-heavy guest the region
+//!   call happens every few dozen instructions, and a dozen virtual `write_word`/`read_word` calls
+//!   per call cost more than the image transfer — see [`WasmCounters::state_sync_words`]. The
+//!   emitter only spills the registers a block wrote, so an untouched register in the read-back
+//!   image still holds the value `sync_in` seeded;
 //!
 //! # What it does not do
 //!
@@ -56,6 +58,7 @@
 //! two copy hooks ([`WasmBackend::with_memory`], [`WasmBackend::last_region_memory_mut`]) then
 //! answer `None`, and [`crate::Cpu::wasm_sync_memory`] is a documented no-op.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -268,8 +271,10 @@ pub struct WasmCounters {
     /// so the next frame's compile quota goes to entries that can keep control in the module.
     pub regions_demoted: usize,
     /// Words copied between the guest state and the module across all calls: sixteen registers each
-    /// way plus the control slots, before any region shrinks it to what it actually touches. For a
-    /// host measuring its own per-call cost, this is the number that matters for short slices.
+    /// way plus the control slots, before any region shrinks it to what it actually touches; a
+    /// narrow region copies only the registers it loads or writes, a wide one (eight or more
+    /// registers) copies the whole file in one transfer each way. For a host measuring its own
+    /// per-call cost, this is the number that matters for short slices.
     pub state_sync_words: usize,
     /// Calls that ended in a side exit.
     pub side_exits: usize,
@@ -351,8 +356,6 @@ struct Region {
     entry_pc: u32,
     /// The block starts the region dispatches to, in slot order.
     blocks: Vec<u32>,
-    /// Which parts of the guest state this region actually moves through the state area.
-    sync: StateSync,
     /// How many calls this region has served, and how many of them ended in a side exit.
     calls: u32,
     side_exits: u32,
@@ -398,42 +401,6 @@ struct PendingCompile {
     ticket: CompileTicket,
     /// The block starts, kept from the plan so installation does not have to plan again.
     blocks: Vec<u32>,
-    sync: StateSync,
-}
-
-/// Which registers a region touches, so a call copies only those instead of the whole file.
-///
-/// The emitter loads exactly the registers its batch reads — plus those it writes, because a fault
-/// may land before the first write — and spills exactly the registers its blocks write. This mirrors
-/// that aggregation ([`super::analyse`]) over the blocks the region was actually built from, so it
-/// is a **superset** of what the module touches. A superset is safe; a subset would hand the module
-/// a stale local.
-#[derive(Clone, Copy, Debug, Default)]
-struct StateSync {
-    /// Registers the module loads at entry.
-    reads: u16,
-    /// Registers the module may spill back on exit.
-    writes: u16,
-    /// Whether the region addresses the `SPSR` word. `MRS`/`MSR` reach it directly through the
-    /// state area rather than through a local, so only they need it seeded or read back.
-    spsr: bool,
-}
-
-/// The state a region built from `blocks` moves, aggregated the way the batch prologue does it.
-fn sync_for(blocks: &[BasicBlock]) -> StateSync {
-    let mut sync = StateSync::default();
-    for block in blocks {
-        let (needs, writes) = super::analyse(block);
-        sync.reads |= needs | writes;
-        sync.writes |= writes;
-        sync.spsr |= block.ops.iter().any(|op| {
-            matches!(
-                op,
-                IrOp::ReadStatus { spsr: true, .. } | IrOp::WriteStatus { spsr: true, .. }
-            )
-        });
-    }
-    sync
 }
 
 /// The compiled backend: a runtime, a layout, and the caches.
@@ -672,6 +639,44 @@ impl WasmBackend {
     /// The hit count an entry currently needs to be worth a compile slot.
     pub fn demand_bar(&self) -> u16 {
         self.demand_bar
+    }
+
+    /// Records one request for `(pc, thumb)` and lets a hot entry start compiling, without
+    /// running guest code or mirroring any register state into the backend.
+    ///
+    /// This is the handback host's cheap demand probe: a segment runner calls it when the guest
+    /// returns from an `SVC` to an entry with no cached region, so the demand distribution sees
+    /// the same return sites the old full probe did. Returns `true` when a compiled region exists
+    /// for the entry afterwards; a background compile that was only queued answers `false` until
+    /// it is polled in.
+    pub fn observe<M: Memory>(
+        &mut self,
+        pc: u32,
+        thumb: bool,
+        memory: &mut M,
+        mut take_budget: impl FnMut() -> bool,
+    ) -> bool {
+        let key = (pc, thumb);
+        if self.regions.contains_key(&key) {
+            return true;
+        }
+        if self.marks.contains_key(&key) {
+            return false;
+        }
+        if self.policy == CompilePolicy::Demand {
+            let hits = self.count_demand(key);
+            if hits < self.demand_bar {
+                self.counters.regions_cold += 1;
+                return false;
+            }
+            self.counters.regions_hot += 1;
+        }
+        if !take_budget() {
+            self.counters.regions_deferred += 1;
+            return false;
+        }
+        let _ = self.compile_region(pc, thumb, memory);
+        self.regions.contains_key(&key)
     }
 
     /// Counts one request for `key` and answers its new hit count.
@@ -1029,7 +1034,6 @@ impl WasmBackend {
         };
         let layout = self.layout;
         let block_pcs: Vec<u32> = blocks.iter().map(|block| block.start_pc).collect();
-        let sync = sync_for(&blocks);
         // A host that compiles in the background takes the module now and answers through
         // `poll_instantiate`; this call — and every call until it lands — interprets the entry.
         if self.pending.len() < self.max_regions
@@ -1040,7 +1044,6 @@ impl WasmBackend {
                 PendingCompile {
                     ticket,
                     blocks: block_pcs,
-                    sync,
                 },
             );
             self.mark_pending(key);
@@ -1063,7 +1066,7 @@ impl WasmBackend {
                 return None;
             }
         };
-        self.install_region(key, pc, instance, block_pcs, sync);
+        self.install_region(key, pc, instance, block_pcs);
         Some(())
     }
 
@@ -1079,7 +1082,6 @@ impl WasmBackend {
         entry_pc: u32,
         instance: Box<dyn WasmInstance>,
         blocks: Vec<u32>,
-        sync: StateSync,
     ) {
         // Evict before inserting, so the cache never exceeds its limit even for one call.
         while self.regions.len() >= self.max_regions && self.evict_oldest() {}
@@ -1094,7 +1096,6 @@ impl WasmBackend {
                 instance,
                 entry_pc,
                 blocks,
-                sync,
                 calls: 0,
                 side_exits: 0,
                 executed: 0,
@@ -1148,19 +1149,24 @@ impl WasmBackend {
         if self.pending.is_empty() {
             return;
         }
-        let tickets: Vec<((u32, bool), CompileTicket)> = self
-            .pending
-            .iter()
-            .map(|(key, pending)| (*key, pending.ticket))
-            .collect();
-        for (key, ticket) in tickets {
-            match self.runtime.poll_instantiate(ticket) {
+        // Poll each ticket while borrowing the pending map and the runtime as disjoint fields.
+        // The common answer is `Pending` for every ticket, so only the rare finished ones are
+        // recorded: the old code collected every ticket into a fresh `Vec` on every call, which is
+        // one allocation and free per guest slice.
+        let mut ready: Vec<((u32, bool), Compiled)> = Vec::new();
+        for (key, pending) in self.pending.iter() {
+            match self.runtime.poll_instantiate(pending.ticket) {
                 Compiled::Pending => {}
+                other => ready.push((*key, other)),
+            }
+        }
+        for (key, result) in ready {
+            match result {
                 Compiled::Ready(instance) => {
                     if let Some(pending) = self.pending.remove(&key) {
                         self.unmark_pending(key);
                         self.counters.regions_async_ready += 1;
-                        self.install_region(key, key.0, instance, pending.blocks, pending.sync);
+                        self.install_region(key, key.0, instance, pending.blocks);
                     }
                 }
                 Compiled::Failed(_) => {
@@ -1171,6 +1177,7 @@ impl WasmBackend {
                     self.counters.engine_traps += 1;
                     self.mark_refused(key);
                 }
+                Compiled::Pending => unreachable!("pending entries are filtered out above"),
             }
         }
     }
@@ -1340,124 +1347,146 @@ impl WasmBackend {
         let pc = state.pc();
         let thumb = state.thumb();
         let key = (pc, thumb);
-        if !self.regions.contains_key(&key) {
-            if self.marks.contains_key(&key) {
-                // Refused, pending, stalled or retired: interpret this entry for now.
-                return None;
-            }
-            if self.policy == CompilePolicy::Demand {
-                // Count every request, including the ones that lose, so the bar sees the
-                // distribution; then the hot path asks the quota once instead of once here and
-                // once again inside `region_for`.
-                let hits = self.count_demand(key);
-                if hits < self.demand_bar {
-                    self.counters.regions_cold += 1;
-                    return None;
-                }
-                self.counters.regions_hot += 1;
-            }
-            if !take_budget() {
-                // The entry would compile now, but the turn's quota is spent: count the deferral
-                // and let the caller interpret.
-                self.counters.regions_deferred += 1;
-                return None;
-            }
-            self.compile_region(pc, thumb, memory)?;
-        }
-        let region = self.regions.get(&(pc, thumb))?;
-        let entry = region.entry_pc;
-        // A region is only enterable at its own entry: the dispatcher's table starts there.
-        if entry != pc {
-            return None;
-        }
         let budget = budget.min(u32::MAX as u64) as u32;
-        self.last = Some((pc, thumb));
-        let region = self.regions.get_mut(&(pc, thumb))?;
-        let sync = region.sync;
         let layout = self.layout;
-        let instance = &mut *region.instance;
-        let synced = sync_in(instance, &layout, state, budget, sync);
-        self.counters.state_sync_words += synced;
-        let result = instance.run(pc, budget);
         let mut executed = 0u64;
         let mut ran = false;
         let mut side_exit = false;
-        let stop = match result {
-            Ok(returned_pc) => {
-                ran = true;
-                self.counters.state_sync_words += desync(instance, &layout, state, sync);
-                // The module charges a whole block before running it, so the remainder can be
-                // negative: the overshoot is one block, the same policy the x64 backend uses.
-                let remaining = instance.read_word(layout.budget_addr()).unwrap_or(0) as i32;
-                executed = (i64::from(budget) - i64::from(remaining)).max(0) as u64;
-                // What translation actually bought: this call ran inside a module, and the module
-                // says how much guest work it charged for. `steps` minus this is the interpreted
-                // share, which is the only honest denominator for "is the JIT worth it".
-                self.counters.instructions_compiled += executed;
-                self.counters.region_calls += 1;
-                // A raise comes first: `SVC`/`BKPT` is a terminator, so the block cannot also have
-                // left through a side exit, and the marker is the more specific answer.
-                if let Some((breakpoint, imm)) = layout.read_exception(instance) {
-                    layout.clear_exception(instance);
-                    state.set_pc(returned_pc);
-                    state.materialize_lazy_flags();
-                    self.counters.raised += 1;
-                    let kind = if breakpoint {
-                        ExceptionKind::Breakpoint(imm)
-                    } else {
-                        ExceptionKind::SoftwareInterrupt(imm)
-                    };
-                    WasmStop::Raised(kind)
-                } else {
-                    match layout.read_side_exit(instance) {
-                        Some(exit) => {
-                            // The PC in the record is authoritative: the module spills it with the
-                            // register file, so the two always describe the same instruction.
-                            side_exit = true;
-                            state.set_pc(exit.pc);
-                            state.materialize_lazy_flags();
-                            self.counters.side_exits += 1;
-                            Self::record_site(&mut self.side_exit_hot, exit.pc, exit.addr);
-                            WasmStop::SideExit(exit)
-                        }
-                        None => {
-                            state.set_pc(returned_pc);
-                            state.materialize_lazy_flags();
-                            WasmStop::Budget
-                        }
+        let mut demote = false;
+        let stop;
+        // One `entry` probe on the hot path. The slow path below runs only when there is no region
+        // for the key; after a synchronous compile the loop repeats and takes the occupied arm.
+        let mut tried_compile = false;
+        loop {
+            match self.regions.entry(key) {
+                Entry::Occupied(occupied) => {
+                    let region = occupied.into_mut();
+                    if region.entry_pc != pc {
+                        // A region is only enterable at its own entry: the dispatcher's table
+                        // starts there.
+                        return None;
                     }
+                    self.last = Some(key);
+                    let instance = &mut *region.instance;
+                    let synced = sync_in(instance, &layout, state, budget);
+                    self.counters.state_sync_words += synced;
+                    let result = instance.run(pc, budget);
+                    stop = match result {
+                        Ok(returned_pc) => {
+                            ran = true;
+                            let desynced = desync(instance, &layout, state);
+                            self.counters.state_sync_words += desynced.words;
+                            // The module charges a whole block before running it, so the
+                            // remainder can be negative: the overshoot is one block, the same
+                            // policy the x64 backend uses.
+                            executed = (i64::from(budget) - i64::from(desynced.remaining as i32))
+                                .max(0) as u64;
+                            // What translation actually bought: this call ran inside a module, and
+                            // the module says how much guest work it charged for. `steps` minus
+                            // this is the interpreted share, which is the only honest denominator
+                            // for "is the JIT worth it".
+                            self.counters.instructions_compiled += executed;
+                            self.counters.region_calls += 1;
+                            // A raise comes first: `SVC`/`BKPT` is a terminator, so the block
+                            // cannot also have left through a side exit, and the marker is the
+                            // more specific answer. The marker comes back inside the same state
+                            // image as the registers, so reading it costs no extra host call.
+                            if let Some((breakpoint, imm)) =
+                                WasmLayout::decode_exception(desynced.exception)
+                            {
+                                state.set_pc(returned_pc);
+                                state.materialize_lazy_flags();
+                                self.counters.raised += 1;
+                                let kind = if breakpoint {
+                                    ExceptionKind::Breakpoint(imm)
+                                } else {
+                                    ExceptionKind::SoftwareInterrupt(imm)
+                                };
+                                WasmStop::Raised(kind)
+                            } else {
+                                match layout.read_side_exit(instance) {
+                                    Some(exit) => {
+                                        // The PC in the record is authoritative: the module spills
+                                        // it with the register file, so the two always describe the
+                                        // same instruction.
+                                        side_exit = true;
+                                        state.set_pc(exit.pc);
+                                        state.materialize_lazy_flags();
+                                        self.counters.side_exits += 1;
+                                        Self::record_site(
+                                            &mut self.side_exit_hot,
+                                            exit.pc,
+                                            exit.addr,
+                                        );
+                                        WasmStop::SideExit(exit)
+                                    }
+                                    None => {
+                                        state.set_pc(returned_pc);
+                                        state.materialize_lazy_flags();
+                                        WasmStop::Budget
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            self.counters.engine_traps += 1;
+                            WasmStop::EngineTrap
+                        }
+                    };
+                    if ran {
+                        region.calls = region.calls.saturating_add(1);
+                        region.executed = region.executed.saturating_add(executed);
+                        if side_exit {
+                            region.side_exits = region.side_exits.saturating_add(1);
+                        }
+                        self.clock = self.clock.wrapping_add(1);
+                        region.last_used = self.clock;
+                        // A region that spends most of its calls bouncing through the host for one
+                        // access costs more than the compiled instructions it retired. Once enough
+                        // calls have shown the cost model above is in the red, retire it and let
+                        // the interpreter serve the entry; the next frames' compile quota goes to
+                        // entries that keep control in the module.
+                        let cost = u64::from(region.calls) * DEMOTE_CALL_COST
+                            + u64::from(region.side_exits) * DEMOTE_SIDE_EXIT_COST;
+                        demote = region.calls >= DEMOTE_MIN_CALLS && region.executed < cost;
+                    }
+                    break;
+                }
+                Entry::Vacant(_) => {
+                    if tried_compile {
+                        return None;
+                    }
+                    if self.marks.contains_key(&key) {
+                        // Refused, pending, stalled or retired: interpret this entry for now.
+                        return None;
+                    }
+                    if self.policy == CompilePolicy::Demand {
+                        // Count every request, including the ones that lose, so the bar sees the
+                        // distribution; then the hot path asks the quota once instead of once here
+                        // and once again inside `region_for`.
+                        let hits = self.count_demand(key);
+                        if hits < self.demand_bar {
+                            self.counters.regions_cold += 1;
+                            return None;
+                        }
+                        self.counters.regions_hot += 1;
+                    }
+                    if !take_budget() {
+                        // The entry would compile now, but the turn's quota is spent: count the
+                        // deferral and let the caller interpret.
+                        self.counters.regions_deferred += 1;
+                        return None;
+                    }
+                    self.compile_region(pc, thumb, memory)?;
+                    tried_compile = true;
                 }
             }
-            Err(_) => {
-                self.counters.engine_traps += 1;
-                WasmStop::EngineTrap
-            }
-        };
-        if ran {
-            let mut demote = false;
-            if let Some(region) = self.regions.get_mut(&key) {
-                region.calls = region.calls.saturating_add(1);
-                region.executed = region.executed.saturating_add(executed);
-                if side_exit {
-                    region.side_exits = region.side_exits.saturating_add(1);
-                }
-                self.clock = self.clock.wrapping_add(1);
-                region.last_used = self.clock;
-                // A region that spends most of its calls bouncing through the host for one access
-                // costs more than the compiled instructions it retired. Once enough calls have
-                // shown the cost model above is in the red, retire it and let the interpreter
-                // serve the entry; the next frames' compile quota goes to entries that keep
-                // control in the module.
-                let cost = u64::from(region.calls) * DEMOTE_CALL_COST
-                    + u64::from(region.side_exits) * DEMOTE_SIDE_EXIT_COST;
-                demote = region.calls >= DEMOTE_MIN_CALLS && region.executed < cost;
-            }
-            if demote {
-                self.regions.remove(&key);
-                self.mark_unprofitable(key);
-                self.counters.regions_demoted += 1;
-                self.region_version = self.region_version.wrapping_add(1);
-            }
+        }
+        if demote {
+            self.regions.remove(&key);
+            self.mark_unprofitable(key);
+            self.counters.regions_demoted += 1;
+            self.region_version = self.region_version.wrapping_add(1);
         }
         let pc = state.pc();
         Some(WasmRun { executed, pc, stop })
@@ -1489,88 +1518,99 @@ fn successors(block: &BasicBlock) -> Vec<u32> {
     out
 }
 
-/// Writes the guest state the module reads at entry: the registers it loads, `CPSR`, `SPSR` when
-/// the region addresses it, the budget and the entry PC, and clears the fault, side-exit and
-/// exception words.
+/// Bytes of the state-area image: the same [`ArmState`] layout the emitter's offsets come from.
+const STATE_IMAGE_LEN: usize = core::mem::size_of::<ArmState>();
+
+/// The fields `desync` reads back that do not live in the host's [`ArmState`].
+struct Desynced {
+    /// Words the image transfer covered.
+    words: usize,
+    /// The budget the module left; the difference from the entry budget is what it executed.
+    remaining: u32,
+    /// The pending-exception marker the module left (0 when none), decoded by
+    /// [`WasmLayout::decode_exception`].
+    exception: u32,
+}
+
+/// Writes the guest state the module reads at entry as one image of [`ArmState`].
 ///
-/// Returns how many words it touched, so a host can watch the per-call cost of a region rather than
-/// only its execution.
+/// The state area *is* an [`ArmState`] laid out by `offset_of!`: every field the module touches
+/// sits at the offset of the host's own struct (see [`WasmLayout::r_addr`] and its siblings). So
+/// instead of one virtual `write_word` per field — a dozen host calls per region call on an
+/// SVC-heavy guest — the host takes one copy of the struct, normalises the fields that are the
+/// module's rather than the host's, and moves it with a single `write_bytes`.
+///
+/// `pending_exception` is normalised to zero: the module starts with no marker, and its own writes
+/// are read back through the image. `fault` and the scratch argument slots (entry PC, instruction
+/// cap, cleared status) are written by the module wrapper itself before the core body starts, so
+/// they need no transfer from here. `jit_budget` carries this call's `budget`, since the module
+/// charges blocks from it. Returns the number of words copied, so a host can still measure the
+/// per-call transfer.
 fn sync_in<M: MemoryWords + ?Sized>(
     memory: &mut M,
     layout: &WasmLayout,
     state: &ArmState,
     budget: u32,
-    sync: StateSync,
 ) -> usize {
-    let mut words = 0;
-    for index in 0..16 {
-        if sync.reads & (1 << index) == 0 {
-            continue;
-        }
-        if memory.write_word(layout.r_addr(index), state.r[index as usize]) {
-            words += 1;
-        }
+    // SAFETY: `ArmState` is a tree of plain `u32` fields (no references, no destructor), so its
+    // bytes are a valid image. The copy yields a fully initialised value; the flag word and the
+    // budget are then overwritten before any byte is read out.
+    let mut image = core::mem::MaybeUninit::<ArmState>::uninit();
+    let image_ptr = image.as_mut_ptr();
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            state as *const ArmState as *const u8,
+            image_ptr as *mut u8,
+            STATE_IMAGE_LEN,
+        );
+        (*image_ptr).fault = 0;
+        (*image_ptr).pending_exception = 0;
+        (*image_ptr).jit_budget = budget;
     }
-    if memory.write_word(layout.cpsr_addr(), state.cpsr.bits()) {
-        words += 1;
+    // SAFETY: every byte of `image` was written above.
+    let bytes = unsafe { core::slice::from_raw_parts(image_ptr as *const u8, STATE_IMAGE_LEN) };
+    if memory.write_bytes(layout.state_offset, bytes) {
+        STATE_IMAGE_LEN / 4
+    } else {
+        0
     }
-    // `SPSR` is not carried in a local — `MRS`/`MSR` read and write the state area's copy — so the
-    // host has to seed it or a `MSR SPSR_*` would merge into whatever the previous call left.
-    if sync.spsr && memory.write_word(layout.spsr_addr(), state.spsr.bits()) {
-        words += 1;
-    }
-    for (addr, value) in [
-        (layout.budget_addr(), budget),
-        (layout.pc_slot_addr(), state.pc()),
-        // The module counts down from `budget` too; the wrapper's `n` is the same ceiling.
-        (layout.count_slot_addr(), budget),
-        (layout.fault_addr(), 0),
-    ] {
-        if memory.write_word(addr, value) {
-            words += 1;
-        }
-    }
-    // A record or a marker left by the previous call would otherwise be read as this call's.
-    layout.clear_side_exit(memory);
-    layout.clear_exception(memory);
-    words += 2;
-    words
 }
 
-/// Reads back the guest state the module may have changed: the registers it spills, `CPSR`, and
-/// `SPSR` when the region addresses it.
+/// Reads the state image back after the module returned and reports the two fields that are not
+/// part of the register/status pair: the remaining budget and the pending-exception marker.
 ///
-/// Only `sync.writes` is read back on purpose. A side exit spills *all* sixteen registers, but the
-/// untouched ones still hold the values `sync_in` put there, so reading them back would be a no-op
-/// at best — and when the region never loaded one, the spilled value is a wasm local's zero, which
-/// the guest state must not adopt.
+/// The module spilled its written registers and `CPSR` into the same image `sync_in` seeded, so
+/// one `read_bytes` returns those and every untouched register as well — an untouched register
+/// still holds exactly the value `sync_in` put there (the emitter only spills written registers).
+/// `lazy_flags`, `cond_cache` and `fault` are host bookkeeping the module never rewrites, so they
+/// are left as the host had them.
 fn desync<M: MemoryWords + ?Sized>(
     memory: &mut M,
     layout: &WasmLayout,
     state: &mut ArmState,
-    sync: StateSync,
-) -> usize {
-    let mut words = 0;
-    for index in 0..16 {
-        if sync.writes & (1 << index) == 0 {
-            continue;
-        }
-        if let Some(value) = memory.read_word(layout.r_addr(index)) {
-            state.r[index as usize] = value;
-            words += 1;
-        }
+) -> Desynced {
+    let mut image = core::mem::MaybeUninit::<ArmState>::uninit();
+    // SAFETY: `read_bytes` fills the whole image; `ArmState`'s fields are all plain `u32`s, so
+    // every bit pattern the module wrote is a valid value.
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(image.as_mut_ptr() as *mut u8, STATE_IMAGE_LEN) };
+    if !memory.read_bytes(layout.state_offset, bytes) {
+        return Desynced {
+            words: 0,
+            remaining: 0,
+            exception: 0,
+        };
     }
-    if let Some(cpsr) = memory.read_word(layout.cpsr_addr()) {
-        state.cpsr = crate::state::Cpsr::from_bits(cpsr);
-        words += 1;
+    // SAFETY: the read above initialised every byte of `image`.
+    let image = unsafe { image.assume_init() };
+    state.r = image.r;
+    state.cpsr = image.cpsr;
+    state.spsr = image.spsr;
+    Desynced {
+        words: STATE_IMAGE_LEN / 4,
+        remaining: image.jit_budget,
+        exception: image.pending_exception,
     }
-    if sync.spsr
-        && let Some(spsr) = memory.read_word(layout.spsr_addr())
-    {
-        state.spsr = crate::state::Cpsr::from_bits(spsr);
-        words += 1;
-    }
-    words
 }
 
 /// FNV-1a over the emitted bytes: the module cache key.

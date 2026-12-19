@@ -739,9 +739,9 @@ pub const PROGRAMS: &[Program] = &[
         name: "an_unlimited_quota_never_defers_a_region",
         cases: &[TWO_REGIONS.budget(8)],
     },
-    // ---- G. Sparse state sync ------------------------------------------------------------------
+    // ---- G. Whole-state image sync -------------------------------------------------------------
     Program {
-        name: "a_call_syncs_only_the_registers_the_region_touches",
+        name: "a_call_moves_the_whole_state_as_one_image",
         cases: &[Case::new("one-register", Code::Arm(&[mov_imm(0, 7), B_SELF])).budget(1)],
     },
     Program {
@@ -751,7 +751,7 @@ pub const PROGRAMS: &[Program] = &[
             .budget(1)],
     },
     Program {
-        name: "a_region_that_never_touches_spsr_does_not_copy_it",
+        name: "the_state_image_carries_spsr_either_way",
         cases: &[
             Case::new("without-spsr", Code::Arm(&[mov_imm(0, 7), B_SELF]))
                 .spsr(0x6000_0013)
@@ -762,7 +762,7 @@ pub const PROGRAMS: &[Program] = &[
         ],
     },
     Program {
-        name: "a_sparse_sync_does_not_leak_state_between_calls",
+        name: "a_state_image_does_not_leak_state_between_calls",
         cases: &[Case::new(
             "two-registers",
             Code::Arm(&[mov_imm(0, 7), mov_imm(1, 9), B_SELF]),

@@ -218,7 +218,7 @@ pub struct Cpu<M: Memory> {
     /// WebAssembly path does not exist as far as this `Cpu` is concerned and everything runs on the
     /// interpreter exactly as before.
     #[cfg(feature = "wasm-backend")]
-    wasm: Option<WasmBackend>,
+    wasm: Option<Box<WasmBackend>>,
     /// Whether [`Cpu::run_wasm`] hands blocks without a compiled region back as
     /// [`WasmStop::Fallback`] instead of interpreting them here.
     ///
@@ -1286,14 +1286,14 @@ impl<M: Memory> Cpu<M> {
     /// [`WasmLayout`](crate::backend::wasm::WasmLayout).
     #[cfg(feature = "wasm-backend")]
     pub fn set_wasm_runtime(&mut self, runtime: Option<Box<dyn WasmRuntime>>, layout: WasmLayout) {
-        self.wasm = runtime.map(|runtime| WasmBackend::new(runtime, layout));
+        self.wasm = runtime.map(|runtime| Box::new(WasmBackend::new(runtime, layout)));
     }
 
     /// Installs a pre-configured backend, or removes one. For tests and hosts that want to set the
     /// cache limits or the compile options.
     #[cfg(feature = "wasm-backend")]
     pub fn set_wasm_backend(&mut self, backend: Option<WasmBackend>) {
-        self.wasm = backend;
+        self.wasm = backend.map(Box::new);
     }
 
     /// Whether a block without a compiled region is handed back to the caller instead of being
@@ -1316,7 +1316,7 @@ impl<M: Memory> Cpu<M> {
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_region_entries(&self) -> Vec<(u32, bool)> {
         self.wasm
-            .as_ref()
+            .as_deref()
             .map(WasmBackend::region_entries)
             .unwrap_or_default()
     }
@@ -1327,21 +1327,49 @@ impl<M: Memory> Cpu<M> {
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_region_version(&self) -> u64 {
         self.wasm
-            .as_ref()
+            .as_deref()
             .map(WasmBackend::region_version)
             .unwrap_or(0)
+    }
+
+    /// Records one demand request for `(pc, thumb)` without running guest code or touching
+    /// [`Self::state`], letting a hot entry queue its region compile and spending this turn's
+    /// compile quota exactly as [`Self::run_wasm`] would for a vacant entry.
+    ///
+    /// Returns `true` when a compiled region exists for the entry afterwards. A handback host
+    /// uses this after an `SVC` dispatch to keep the demand profile without a full state mirror
+    /// on every host call.
+    #[cfg(feature = "wasm-backend")]
+    pub fn wasm_observe(&mut self, pc: u32, thumb: bool) -> bool {
+        let Cpu {
+            wasm,
+            memory,
+            compile_budget,
+            ..
+        } = self;
+        let Some(backend) = wasm.as_deref_mut() else {
+            return false;
+        };
+        backend.observe(pc, thumb, memory, || match *compile_budget {
+            None => true,
+            Some(left) if left > 0 => {
+                *compile_budget = Some(left - 1);
+                true
+            }
+            Some(_) => false,
+        })
     }
 
     /// The installed backend, if any.
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_backend(&self) -> Option<&WasmBackend> {
-        self.wasm.as_ref()
+        self.wasm.as_deref()
     }
 
     /// The installed backend, if any, mutably.
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_backend_mut(&mut self) -> Option<&mut WasmBackend> {
-        self.wasm.as_mut()
+        self.wasm.as_deref_mut()
     }
 
     /// Runs `sync` on the linear memory of the region at the guest's current PC, compiling it if
@@ -1460,9 +1488,8 @@ impl<M: Memory> Cpu<M> {
     /// at slice boundaries rather than on every sample.
     #[cfg(feature = "wasm-backend")]
     pub fn wasm_poll_pending(&mut self) {
-        if let Some(mut backend) = self.wasm.take() {
+        if let Some(backend) = self.wasm.as_deref_mut() {
             backend.poll_pending();
-            self.wasm = Some(backend);
         }
     }
 

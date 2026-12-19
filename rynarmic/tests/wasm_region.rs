@@ -1933,23 +1933,28 @@ fn an_unlimited_quota_never_defers_a_region() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// G. State sync: only what the region actually touches.
+// G. State sync: the whole state moves as one image.
 // ---------------------------------------------------------------------------------------------
 
+/// Words one region call moves through the state area: the whole `ArmState` image each way.
+/// The wrapper's three scratch words (entry PC, instruction cap, cleared status) are written by
+/// the module's own prologue from its arguments, not transferred by the host.
+fn state_sync_call_cost() -> usize {
+    2 * (std::mem::size_of::<rynarmic::state::ArmState>() / 4)
+}
+
 #[test]
-fn a_call_syncs_only_the_registers_the_region_touches() {
-    // `mov r0, #7` then a self-loop touches one register. A full sync would hand over all sixteen
-    // each way plus `SPSR`; the measured count has to show the difference, or there is no evidence
-    // the region-level analysis is doing anything.
-    let case = corpus::case("a_call_syncs_only_the_registers_the_region_touches");
+fn a_call_moves_the_whole_state_as_one_image() {
+    // A one-register region and a wide one now pay the same transfer: one image of `ArmState`
+    // each way (plus the scratch slots), which replaces one virtual host call per field. The
+    // count is what a host sees as the per-call state cost.
+    let case = corpus::case("a_call_moves_the_whole_state_as_one_image");
     let mut cpu = compiled(case);
     push(&mut cpu);
     let outcome = cpu.run_wasm(1);
     assert_eq!(outcome.stop, WasmStop::Budget);
     let synced = cpu.wasm_backend().unwrap().counters().state_sync_words;
-    // One register in, one out, `CPSR` both ways, four control slots plus the two clears on the way
-    // in. The whole file would be 16 + 16 registers + 2 x CPSR + 4 slots + 2 clears = 42.
-    assert_eq!(synced, 10, "r0 only, not the whole file");
+    assert_eq!(synced, state_sync_call_cost());
     pull(&mut cpu);
 }
 
@@ -1964,41 +1969,36 @@ fn a_region_that_reads_a_register_outside_itself_still_gets_it() {
     assert_eq!(outcome.stop, WasmStop::Budget);
     assert_eq!(cpu.state.r[0], 42);
     let synced = cpu.wasm_backend().unwrap().counters().state_sync_words;
-    assert!(synced <= 12, "two registers, not the file: {synced}");
+    assert_eq!(synced, state_sync_call_cost());
     pull(&mut cpu);
 }
 
 #[test]
-fn a_region_that_never_touches_spsr_does_not_copy_it() {
-    // `SPSR` costs one word each way. A region without `MRS`/`MSR` must not pay it.
-    let without_spsr = corpus::labelled(
-        "a_region_that_never_touches_spsr_does_not_copy_it",
-        "without-spsr",
-    );
+fn the_state_image_carries_spsr_either_way() {
+    // `SPSR` rides in the same state image as the registers now, so a region that never mentions
+    // it pays exactly the same transfer as one that does; `mrs` still reads the seeded value.
+    let without_spsr = corpus::labelled("the_state_image_carries_spsr_either_way", "without-spsr");
     let mut cpu = compiled(without_spsr);
     push(&mut cpu);
     let _ = cpu.run_wasm(1);
     let without = cpu.wasm_backend().unwrap().counters().state_sync_words;
-    assert_eq!(without, 10);
-    // The same register file with an `mrs` in the block pays for it.
-    let with_spsr = corpus::labelled(
-        "a_region_that_never_touches_spsr_does_not_copy_it",
-        "with-spsr",
-    );
+    assert_eq!(without, state_sync_call_cost());
+    // The same state image with an `mrs` in the block pays the same and reads the value.
+    let with_spsr = corpus::labelled("the_state_image_carries_spsr_either_way", "with-spsr");
     let mut cpu = compiled(with_spsr);
     push(&mut cpu);
     let _ = cpu.run_wasm(1);
     let with = cpu.wasm_backend().unwrap().counters().state_sync_words;
-    assert_eq!(with, without + 2, "spsr seeded and read back: {with}");
+    assert_eq!(with, without, "spsr rides along with the state image");
     assert_eq!(cpu.state.r[0], 0x6000_0013, "the read SPSR");
     pull(&mut cpu);
 }
 
 #[test]
-fn a_sparse_sync_does_not_leak_state_between_calls() {
+fn a_state_image_does_not_leak_state_between_calls() {
     // Two calls over different regions, back to back: the second must not see anything the first
     // left in the state area, and neither may read a register the other wrote.
-    let case = corpus::case("a_sparse_sync_does_not_leak_state_between_calls");
+    let case = corpus::case("a_state_image_does_not_leak_state_between_calls");
     let mut cpu = compiled(case);
     push(&mut cpu);
     let first = cpu.run_wasm(1);
@@ -2010,6 +2010,58 @@ fn a_sparse_sync_does_not_leak_state_between_calls() {
     assert_eq!(cpu.state.r[0], 7, "r0 survived the second call");
     assert!(cpu.state.r[1] == 9 || cpu.state.pc() != CODE, "or moved on");
     pull(&mut cpu);
+}
+
+#[test]
+fn a_wide_region_keeps_untouched_registers_across_a_side_exit() {
+    // Nine `mov`s touch nine registers, all of which come back in the whole-state image. Then a
+    // far PC-relative store side-exits before executing. The untouched registers (r9..) must
+    // survive that exit: the side-exit spill used to store every wasm local even though an
+    // unloaded local is zero, and the whole-image read-back would have adopted it.
+    static WORDS: &[u32] = &[
+        corpus::mov_imm(0, 1),
+        corpus::mov_imm(1, 2),
+        corpus::mov_imm(2, 3),
+        corpus::mov_imm(3, 4),
+        corpus::mov_imm(4, 5),
+        corpus::mov_imm(5, 6),
+        corpus::mov_imm(6, 7),
+        corpus::mov_imm(7, 8),
+        corpus::mov_imm(8, 9),
+        corpus::STR_PC_FAR,
+        corpus::B_SELF,
+    ];
+    static WINDOWS: &[corpus::Window] = &[corpus::ram(CODE, 0x100)];
+    let case = corpus::Case::new("wide-side-exit", corpus::Code::Arm(WORDS))
+        .regs(corpus::regs(&[
+            (9, 0x9999_0009),
+            (10, 0xAAAA_000A),
+            (14, 0xEEEE_000E),
+        ]))
+        .windows(WINDOWS);
+    let mut cpu = compiled(&case);
+    push_allow_refusal(&mut cpu);
+    let outcome = cpu.run_wasm(65_536);
+    assert!(
+        matches!(outcome.stop, WasmStop::SideExit(_)),
+        "stop: {:?}",
+        outcome.stop
+    );
+    for reg in 0..9 {
+        assert_eq!(
+            cpu.state.r[reg],
+            reg as u32 + 1,
+            "the moves before the access ran (r{reg})"
+        );
+    }
+    assert_eq!(cpu.state.r[9], 0x9999_0009, "untouched r9 survived");
+    assert_eq!(cpu.state.r[10], 0xAAAA_000A, "untouched r10 survived");
+    assert_eq!(cpu.state.r[14], 0xEEEE_000E, "untouched lr survived");
+    assert_eq!(
+        cpu.wasm_backend().unwrap().counters().state_sync_words,
+        state_sync_call_cost(),
+        "the state image each way"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3435,6 +3487,34 @@ fn a_demand_floor_keeps_an_entry_interpreted_until_it_is_asked_enough() {
         "it stayed cold until the floor was reached: {counters:?}"
     );
     assert_eq!(cpu.state.r[2], 0x42, "the store/load pair still works");
+}
+
+/// `wasm_observe` counts a demand request and compiles a hot entry without touching CPU state.
+#[test]
+fn wasm_observe_counts_demand_and_compiles_without_running_guest_code() {
+    let case = corpus::Case::new("observe-demand", corpus::Code::Arm(STORE_THEN_LOAD))
+        .regs(corpus::regs(&[(0, 0x100), (1, 0x42)]));
+    let mut cpu = shared_cpu(&case, shared_layout());
+    {
+        let backend = cpu.wasm_backend_mut().unwrap();
+        backend.set_compile_policy(CompilePolicy::Demand);
+        backend.set_demand_min_hits(8);
+        backend.set_demand_share(32);
+    }
+    let before_r = cpu.state.r;
+    let before_cpsr = cpu.state.cpsr;
+    let before_pc = cpu.state.pc();
+    for hit in 1..8 {
+        assert!(!cpu.wasm_observe(CODE, false), "hit {hit} stays cold");
+    }
+    let counters = cpu.wasm_backend().unwrap().counters();
+    assert_eq!(counters.demands_tracked, 1, "{counters:?}");
+    assert_eq!(cpu.wasm_backend().unwrap().region_count(), 0);
+    assert!(cpu.wasm_observe(CODE, false), "the floor hit compiles the entry");
+    assert_eq!(cpu.wasm_backend().unwrap().region_count(), 1);
+    assert_eq!(cpu.state.r, before_r, "observe must not touch registers");
+    assert_eq!(cpu.state.cpsr, before_cpsr, "observe must not touch CPSR");
+    assert_eq!(cpu.state.pc(), before_pc, "observe must not move PC");
 }
 
 /// A region whose calls mostly bounce out for a side exit is retired and stays interpreted.

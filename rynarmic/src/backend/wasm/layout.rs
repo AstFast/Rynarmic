@@ -322,6 +322,11 @@ impl WasmLayout {
     /// disagreeing about a word they both own.
     pub fn read_exception<M: MemoryWords + ?Sized>(&self, memory: &mut M) -> Option<(bool, u32)> {
         let marker = memory.read_word(self.exception_addr())?;
+        Self::decode_exception(marker)
+    }
+
+    /// Decodes a pending-exception marker word, or `None` when no exception is pending.
+    pub fn decode_exception(marker: u32) -> Option<(bool, u32)> {
         if marker & (1 << 31) == 0 {
             return None;
         }
