@@ -23,8 +23,8 @@
 //! running, so it is used only for the host's own generated code and guest data must never be
 //! allowed to land in it.
 //!
-//! Android's app sandbox rejects anonymous RWX mappings (the `execmem` SELinux deny), so on Unix
-//! the arena falls back to a **W^X dual mapping** of one `memfd`: a writable alias the arena copies
+//! Depending on sandbox policy, anonymous RWX mappings may be rejected (`execmem` on SELinux).
+//! On Unix the arena then falls back to a **W^X dual mapping** of one `memfd`: a writable alias it copies
 //! into and a read-execute alias the generated code is entered through. Both aliases share the same
 //! pages (`MAP_SHARED`), so a store through `write` is visible at `exec` after the I-cache flush.
 //! `RYN_JIT_WX=1` forces that path, which is how it is exercised on the device and in CI.
@@ -69,8 +69,24 @@ impl CodeArena {
     /// constructor fallible — the interpreter is a complete, usable path, and running without a JIT
     /// is merely slow.
     pub fn new(len: usize) -> Self {
+        Self::allocate(len, false)
+    }
+
+    /// Reserve separate writable and executable aliases without mutating process environment.
+    /// An unavailable mapping retains the same zero-capacity fallback as [`Self::new`].
+    #[cfg(unix)]
+    pub fn new_wx(len: usize) -> Self {
+        Self::allocate(len, true)
+    }
+
+    fn allocate(len: usize, dual_only: bool) -> Self {
         let len = page_round(len.max(MIN_BLOCK_ROOM));
-        match unsafe { reserve(len) } {
+        let mapping = if len == 0 {
+            None
+        } else {
+            unsafe { reserve(len, dual_only) }
+        };
+        match mapping {
             Some(mapping) => Self {
                 write: mapping.write,
                 exec: mapping.exec,
@@ -96,6 +112,11 @@ impl CodeArena {
     /// Whether the memory was really obtained.
     pub fn is_available(&self) -> bool {
         self.len != 0
+    }
+
+    /// Whether writes and execution use separate aliases of the same backing pages.
+    pub fn is_dual_mapped(&self) -> bool {
+        self.is_available() && self.write != self.exec
     }
 
     /// How many bytes are still allocatable.
@@ -136,6 +157,10 @@ impl CodeArena {
             let dst = (self.write as *mut u8).add(start);
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
         }
+        // Publishing belongs to the writer: only the arena knows both aliases. Cleaning the RX
+        // alias alone does not clean stores through RW, and may fault on some Android kernels.
+        #[cfg(target_arch = "aarch64")]
+        publish_code(self.write + start, self.exec + start, bytes.len());
         self.used = end;
         Some(self.exec + start)
     }
@@ -181,8 +206,65 @@ fn align_up(n: usize) -> usize {
 
 #[inline]
 fn page_round(n: usize) -> usize {
-    const PAGE: usize = 4096;
-    (n + PAGE - 1) & !(PAGE - 1)
+    round_to_page(n, page_size()).unwrap_or(0)
+}
+
+fn round_to_page(n: usize, page: usize) -> Option<usize> {
+    if !page.is_power_of_two() {
+        return None;
+    }
+    n.checked_add(page - 1).map(|end| end & !(page - 1))
+}
+
+#[cfg(unix)]
+fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        unsafe extern "C" {
+            fn getpagesize() -> i32;
+        }
+        usize::try_from(unsafe { getpagesize() })
+            .ok()
+            .filter(|p| p.is_power_of_two())
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(not(unix))]
+fn page_size() -> usize {
+    4096
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn cache_line_sizes(ctr: u64) -> (usize, usize) {
+    // CTR_EL0: DminLine[19:16], IminLine[3:0], each log2(words per line).
+    (4usize << ((ctr >> 16) & 15), 4usize << (ctr & 15))
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn cache_lines(base: usize, len: usize, line: usize) -> impl Iterator<Item = usize> {
+    let first = if len == 0 { base } else { base & !(line - 1) };
+    (first..base + len).step_by(line)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn publish_code(write: usize, exec: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+        let (dline, iline) = cache_line_sizes(ctr);
+        for address in cache_lines(write, len, dline) {
+            core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack));
+        }
+        core::arch::asm!("dsb ish", options(nostack));
+        for address in cache_lines(exec, len, iline) {
+            core::arch::asm!("ic ivau, {}", in(reg) address, options(nostack));
+        }
+        core::arch::asm!("dsb ish", "isb", options(nostack));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +285,7 @@ struct Mapping {
 }
 
 #[cfg(windows)]
-unsafe fn reserve(len: usize) -> Option<Mapping> {
+unsafe fn reserve(len: usize, _dual_only: bool) -> Option<Mapping> {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
@@ -334,8 +416,9 @@ unsafe fn dual_map(len: usize) -> Option<Mapping> {
 }
 
 #[cfg(unix)]
-unsafe fn reserve(len: usize) -> Option<Mapping> {
-    let force_wx = std::env::var_os("RYN_JIT_WX").is_some();
+unsafe fn reserve(len: usize, dual_only: bool) -> Option<Mapping> {
+    let diagnostics = std::env::var_os("RYN_JIT_WX").is_some();
+    let force_wx = dual_only || diagnostics;
     if !force_wx && let Some(at) = unsafe { anon_rwx(len) } {
         return Some(Mapping {
             write: at,
@@ -345,7 +428,7 @@ unsafe fn reserve(len: usize) -> Option<Mapping> {
         });
     }
     let mapping = unsafe { dual_map(len) };
-    if force_wx && let Some(mapping) = &mapping {
+    if diagnostics && let Some(mapping) = &mapping {
         eprintln!(
             "jit: W^X dual mapping (rw {:#x}, rx {:#x})",
             mapping.write, mapping.exec
@@ -368,7 +451,7 @@ unsafe fn release(mapping: &Mapping) {
 }
 
 #[cfg(not(any(windows, unix)))]
-unsafe fn reserve(_len: usize) -> Option<Mapping> {
+unsafe fn reserve(_len: usize, _dual_only: bool) -> Option<Mapping> {
     None
 }
 
@@ -378,6 +461,68 @@ unsafe fn release(_mapping: &Mapping) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unequal_instruction_and_data_cache_lines_are_not_swapped() {
+        let (data, instruction) = cache_line_sizes((5 << 16) | 4);
+        assert_eq!((data, instruction), (128, 64));
+        assert_eq!(cache_line_sizes((4 << 16) | 5), (64, 128));
+        assert_eq!(cache_line_sizes((4 << 16) | 4), (64, 64));
+    }
+
+    #[test]
+    fn publication_covers_unaligned_ranges_through_each_alias() {
+        let (data, instruction) = cache_line_sizes((5 << 16) | 4);
+        assert_eq!(
+            cache_lines(0x1003, 130, data).collect::<Vec<_>>(),
+            [0x1000, 0x1080]
+        );
+        assert_eq!(
+            cache_lines(0x8043, 130, instruction).collect::<Vec<_>>(),
+            [0x8040, 0x8080, 0x80c0]
+        );
+        assert_eq!(cache_lines(0x1003, 0, data).count(), 0);
+        assert_eq!(
+            cache_lines(0x8040, 64, instruction).collect::<Vec<_>>(),
+            [0x8040]
+        );
+    }
+
+    #[test]
+    fn allocation_rounds_to_actual_page_size_and_rejects_overflow() {
+        for page in [4096, 16384, 65536] {
+            assert_eq!(round_to_page(1, page), Some(page));
+            assert_eq!(round_to_page(page, page), Some(page));
+            assert_eq!(round_to_page(page + 1, page), Some(2 * page));
+        }
+        assert_eq!(round_to_page(usize::MAX, 16384), None);
+        assert_eq!(round_to_page(1, 0), None);
+        assert_eq!(round_to_page(1, 123), None);
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn reset_publishes_rewritten_code_at_the_same_address() {
+        let mut arena = CodeArena::new(1 << 16);
+        if !arena.is_available() {
+            return;
+        }
+        let first = arena.next_address();
+        for value in [42u32, 7, 99, 0, 42] {
+            arena.reset();
+            #[cfg(target_arch = "x86_64")]
+            let code = [0xb8, value as u8, 0, 0, 0, 0xc3].to_vec();
+            #[cfg(target_arch = "aarch64")]
+            let code = [0x5280_0000 | (value << 5), 0xd65f_03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let at = arena.commit(&code).expect("space for a rewritten block");
+            assert_eq!(at, first);
+            let run: extern "C" fn() -> u32 = unsafe { std::mem::transmute(at) };
+            assert_eq!(run(), value);
+        }
+    }
 
     /// This memory really has to be executable: the whole pooling scheme rests on it.
     ///
@@ -403,20 +548,6 @@ mod tests {
             return;
         }
         let at = arena.commit(&code).expect("a fresh arena has room");
-        // AArch64 does not snoop the I-cache against stores: the backend flushes after every
-        // commit, and this test writes code directly, so it has to flush too.
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            core::arch::asm!(
-                "dc cvau, {p}",
-                "dsb ish",
-                "ic ivau, {p}",
-                "dsb ish",
-                "isb",
-                p = in(reg) at as u64,
-                options(nostack),
-            );
-        }
         let run: extern "C" fn() -> u32 = unsafe { std::mem::transmute(at) };
         assert_eq!(run(), 42, "the machine code written in has to run");
     }
@@ -426,10 +557,13 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn dual_mapping_is_writable_and_executable() {
-        let len = page_round(4096);
-        let mapping = unsafe { dual_map(len) }.expect("the memfd dual mapping should succeed");
-        assert_ne!(
-            mapping.write, mapping.exec,
+        let mut arena = CodeArena::new_wx(4096);
+        assert!(
+            arena.is_available(),
+            "the memfd dual mapping should succeed"
+        );
+        assert!(
+            arena.is_dual_mapped(),
             "the aliases must not be the same address"
         );
         #[cfg(target_arch = "x86_64")]
@@ -438,30 +572,14 @@ mod tests {
         let code = [0x40u8, 0x05, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let code = [0u8; 0];
-        unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), mapping.write as *mut u8, code.len());
-        }
-        // A store through `write` is visible through `exec`: one memfd, two MAP_SHARED aliases.
-        let seen = unsafe { std::ptr::read_volatile(mapping.exec as *const u8) };
+        let at = arena.commit(&code).expect("a fresh arena has room");
+        let seen = unsafe { std::ptr::read_volatile(at as *const u8) };
         assert_eq!(seen, code[0], "the aliases must share the same pages");
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                core::arch::asm!(
-                    "dc cvau, {p}",
-                    "dsb ish",
-                    "ic ivau, {p}",
-                    "dsb ish",
-                    "isb",
-                    p = in(reg) mapping.exec as u64,
-                    options(nostack),
-                );
-            }
-            let run: extern "C" fn() -> u32 = unsafe { std::mem::transmute(mapping.exec) };
+            let run: extern "C" fn() -> u32 = unsafe { std::mem::transmute(at) };
             assert_eq!(run(), 42, "the execute alias has to run the bytes");
         }
-        unsafe { release(&mapping) };
     }
 
     /// The address asked for before assembling and the one commit lands at must agree: `VecAssembler`

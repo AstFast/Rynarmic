@@ -34,6 +34,8 @@ wasmparser = "0.263"
 
 [features]
 default = []
+# Diagnostic timing of native compilation and recycling; no timers in default builds.
+cache-profile = []
 # The WebAssembly backend and its emitters.
 wasm-backend = ["dep:wasm-encoder"]
 # Test-only: inverts every guard and branch, so the differential suite must fail.

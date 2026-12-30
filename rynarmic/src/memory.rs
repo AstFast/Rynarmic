@@ -165,7 +165,10 @@ impl SimpleMemory {
     /// A direct read for test assertions (out of range gives 0).
     pub fn peek_u32(&self, addr: u32) -> u32 {
         let offset = addr.wrapping_sub(self.base) as usize;
-        if offset + 4 <= self.data.len() {
+        if offset
+            .checked_add(4)
+            .is_some_and(|end| end <= self.data.len())
+        {
             u32::from_le_bytes([
                 self.data[offset],
                 self.data[offset + 1],
@@ -243,7 +246,10 @@ impl Memory for SimpleMemory {
     // Slicing by width directly, to avoid the per-byte callback cost of the default methods
     fn read_u16(&mut self, addr: u32) -> u16 {
         let offset = addr.wrapping_sub(self.base) as usize;
-        match self.data.get(offset..offset + 2) {
+        let Some(end) = offset.checked_add(2) else {
+            return 0;
+        };
+        match self.data.get(offset..end) {
             Some(bytes) => u16::from_le_bytes([bytes[0], bytes[1]]),
             None => 0,
         }
@@ -251,14 +257,20 @@ impl Memory for SimpleMemory {
 
     fn write_u16(&mut self, addr: u32, value: u16) {
         let offset = addr.wrapping_sub(self.base) as usize;
-        if let Some(slot) = self.data.get_mut(offset..offset + 2) {
+        let Some(end) = offset.checked_add(2) else {
+            return;
+        };
+        if let Some(slot) = self.data.get_mut(offset..end) {
             slot.copy_from_slice(&value.to_le_bytes());
         }
     }
 
     fn read_u32(&mut self, addr: u32) -> u32 {
         let offset = addr.wrapping_sub(self.base) as usize;
-        match self.data.get(offset..offset + 4) {
+        let Some(end) = offset.checked_add(4) else {
+            return 0;
+        };
+        match self.data.get(offset..end) {
             Some(bytes) => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             None => 0,
         }
@@ -266,7 +278,10 @@ impl Memory for SimpleMemory {
 
     fn write_u32(&mut self, addr: u32, value: u32) {
         let offset = addr.wrapping_sub(self.base) as usize;
-        if let Some(slot) = self.data.get_mut(offset..offset + 4) {
+        let Some(end) = offset.checked_add(4) else {
+            return;
+        };
+        if let Some(slot) = self.data.get_mut(offset..end) {
             slot.copy_from_slice(&value.to_le_bytes());
         }
     }

@@ -6,6 +6,20 @@
 //! [`BasicBlock`](crate::BasicBlock) to machine code; any block it cannot compile stays with the
 //! interpreter, so a backend is always allowed to cover only part of the instruction set.
 
+/// Phases of the last successful x64 emission on the current thread.
+#[cfg(feature = "cache-profile")]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeEmitProfile {
+    pub guest_pc: u32,
+    pub code_bytes: usize,
+    pub setup: std::time::Duration,
+    pub instructions: std::time::Duration,
+    pub finalize: std::time::Duration,
+    pub commit: std::time::Duration,
+    pub finish: std::time::Duration,
+    pub total: std::time::Duration,
+}
+
 // The code-memory container depends on std alone, so it compiles on every platform: it has to
 // exist off x86-64 too, because `Core` holds one unconditionally. No block is ever compiled into
 // it there.

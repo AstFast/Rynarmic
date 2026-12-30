@@ -70,6 +70,43 @@ pub extern "system" fn Java_com_rynarmic_NativeCore_nativeMemorySize(
     unsafe { rynarmic_capi::ryn_memory_size(handle as usize as *mut Core) as jint }
 }
 
+/// The portion of a Java byte array covered by flat guest memory, without address wraparound.
+#[derive(Debug, PartialEq, Eq)]
+struct TransferRange {
+    array_offset: usize,
+    memory_offset: usize,
+    len: usize,
+}
+
+fn transfer_range(address: u32, len: usize, base: u32, size: u32) -> Option<TransferRange> {
+    let start = u64::from(address);
+    let from = start.max(u64::from(base));
+    let to = (start + len as u64).min(u64::from(base) + u64::from(size));
+    (from < to).then(|| TransferRange {
+        array_offset: (from - start) as usize,
+        memory_offset: (from - u64::from(base)) as usize,
+        len: (to - from) as usize,
+    })
+}
+
+fn zero_array_region(
+    env: &JNIEnv<'_>,
+    array: &JByteArray<'_>,
+    start: usize,
+    len: usize,
+) -> jni::errors::Result<()> {
+    // Out-of-range output needs no heap allocation, even for a large Java array.
+    let zeros = [0i8; 4096];
+    let mut offset = start;
+    let end = start + len;
+    while offset < end {
+        let count = (end - offset).min(zeros.len());
+        env.set_byte_array_region(array, offset as jint, &zeros[..count])?;
+        offset += count;
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rynarmic_NativeCore_nativeLoad(
     env: JNIEnv,
@@ -82,18 +119,20 @@ pub extern "system" fn Java_com_rynarmic_NativeCore_nativeLoad(
         Ok(n) if n > 0 => n as usize,
         _ => return,
     };
-    let mut bytes = vec![0i8; len];
-    if env.get_byte_array_region(&data, 0, &mut bytes).is_err() {
+    let handle = handle as usize as *mut Core;
+    // SAFETY: the handle follows the same lifetime and single-thread contract as the C ABI.
+    let base = unsafe { rynarmic_capi::ryn_memory_base(handle) };
+    let size = unsafe { rynarmic_capi::ryn_memory_size(handle) };
+    let Some(range) = transfer_range(address as u32, len, base, size) else {
         return;
-    }
-    unsafe {
-        rynarmic_capi::ryn_load(
-            handle as usize as *mut Core,
-            address as u32,
-            bytes.as_ptr() as *const u8,
-            len as u32,
-        );
-    }
+    };
+    let ptr = unsafe { rynarmic_capi::ryn_memory_ptr(handle) };
+    // SAFETY: the checked range is within the stable guest buffer; Java arrays cannot alias it.
+    // This only copies bytes through JNI, without pinning a Java array or executing guest code.
+    let destination = unsafe {
+        std::slice::from_raw_parts_mut(ptr.add(range.memory_offset).cast::<i8>(), range.len)
+    };
+    let _ = env.get_byte_array_region(&data, range.array_offset as jint, destination);
 }
 
 #[unsafe(no_mangle)]
@@ -108,16 +147,29 @@ pub extern "system" fn Java_com_rynarmic_NativeCore_nativeRead(
         Ok(n) if n > 0 => n as usize,
         _ => return,
     };
-    let mut bytes = vec![0i8; len];
-    unsafe {
-        rynarmic_capi::ryn_read(
-            handle as usize as *mut Core,
-            address as u32,
-            bytes.as_mut_ptr() as *mut u8,
-            len as u32,
-        );
+    let handle = handle as usize as *mut Core;
+    // SAFETY: the handle follows the same lifetime and single-thread contract as the C ABI.
+    let base = unsafe { rynarmic_capi::ryn_memory_base(handle) };
+    let size = unsafe { rynarmic_capi::ryn_memory_size(handle) };
+    let Some(range) = transfer_range(address as u32, len, base, size) else {
+        let _ = zero_array_region(&env, &out, 0, len);
+        return;
+    };
+    let ptr = unsafe { rynarmic_capi::ryn_memory_ptr(handle) };
+    // SAFETY: the range is mapped and the Java output cannot alias native guest memory.
+    let source =
+        unsafe { std::slice::from_raw_parts(ptr.add(range.memory_offset).cast::<i8>(), range.len) };
+    if env
+        .set_byte_array_region(&out, range.array_offset as jint, source)
+        .is_err()
+    {
+        return;
     }
-    let _ = env.set_byte_array_region(&out, 0, &bytes);
+    if zero_array_region(&env, &out, 0, range.array_offset).is_err() {
+        return;
+    }
+    let suffix = range.array_offset + range.len;
+    let _ = zero_array_region(&env, &out, suffix, len - suffix);
 }
 
 #[unsafe(no_mangle)]
@@ -127,6 +179,9 @@ pub extern "system" fn Java_com_rynarmic_NativeCore_nativeRun(
     handle: jlong,
     max_instructions: jlong,
 ) -> jlong {
+    if max_instructions <= 0 {
+        return 0;
+    }
     unsafe {
         rynarmic_capi::ryn_run(handle as usize as *mut Core, max_instructions as u64) as jlong
     }

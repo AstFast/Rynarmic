@@ -18,6 +18,44 @@ use crate::ir::IrOp;
 use crate::memory::{AccessFault, AccessKind, Memory};
 use crate::state::ArmState;
 
+/// Timing of the most recent capacity recycle; available only with `cache-profile`.
+#[cfg(feature = "cache-profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeCacheRecycleProfile {
+    pub cached_slots: usize,
+    pub scanned_slots: usize,
+    pub native_blocks: usize,
+    pub retired_blocks: usize,
+    pub link_buckets: usize,
+    pub scan: std::time::Duration,
+    pub links: std::time::Duration,
+    pub blocks: std::time::Duration,
+    pub arena: std::time::Duration,
+    pub total: std::time::Duration,
+}
+
+#[cfg(feature = "cache-profile")]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeCacheReclaimProfile {
+    pub blocks: usize,
+    pub elapsed: std::time::Duration,
+}
+
+/// Timing of a native compilation attempt. Deferred blocks do not update this record.
+#[cfg(feature = "cache-profile")]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeCompileProfile {
+    pub sequence: u64,
+    pub guest_pc: u32,
+    pub produced_code: bool,
+    pub prepare: std::time::Duration,
+    pub trace: std::time::Duration,
+    pub emit: std::time::Duration,
+    pub register: std::time::Duration,
+    pub total: std::time::Duration,
+    pub backend: Option<backend::NativeEmitProfile>,
+}
+
 /// Something that happened during execution and needs the host's attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExceptionKind {
@@ -156,7 +194,7 @@ pub struct Cpu<M: Memory> {
     /// produce no machine code (`entry` stays null, so they run on the interpreter) and are filled in
     /// next turn when the budget refreshes — the cost of entering a new scene is spread over several
     /// frames that way. Unlike `jit_enabled`, changing this does **not** clear the cache: it affects
-    /// only future translations, and already-compiled blocks keep running.
+    /// only future compilations, and already-compiled blocks keep running.
     compile_budget: Option<u32>,
     /// Whether to inline accesses inside a window as host `mov`s.
     ///
@@ -179,6 +217,9 @@ pub struct Cpu<M: Memory> {
     /// lives in [`Core::code_arena`]'s mapping, so `Vec` reallocation moving the `JitBlock`
     /// structures does not invalidate it.
     jit_arena: Vec<JitBlock>,
+    /// Inaccessible metadata from old native generations, freed in bounded batches on compilation.
+    /// Their machine code has already been reset; these blocks must never be entered or linked.
+    retired_jit: Vec<JitBlock>,
     /// The machine code itself: one block of memory appended to block by block.
     ///
     /// Once every block carried its own `mmap` plus `mprotect`, which was 62% of the per-block
@@ -212,6 +253,21 @@ pub struct Cpu<M: Memory> {
     /// inside the slot. Direct mapping rather than a hash table, because a typical block is only 2 to
     /// 10 instructions and hashing would eat the gain.
     blocks: Vec<Option<BlockSlot>>,
+    /// Each occupied index appears once; capacity resets only visit populated slots.
+    occupied_block_indices: Vec<usize>,
+    cached_blocks: usize,
+    compiled_blocks: usize,
+    /// Changes whenever native entries and their link slots are released.
+    code_cache_generation: u64,
+    native_cache_recycles: u64,
+    #[cfg(feature = "cache-profile")]
+    last_native_cache_recycle_profile: Option<NativeCacheRecycleProfile>,
+    #[cfg(feature = "cache-profile")]
+    last_native_cache_reclaim_profile: Option<NativeCacheReclaimProfile>,
+    #[cfg(feature = "cache-profile")]
+    native_compile_sequence: u64,
+    #[cfg(feature = "cache-profile")]
+    last_native_compile_profile: Option<NativeCompileProfile>,
     /// The WebAssembly backend, when a host has installed one (see [`Cpu::set_wasm_runtime`]).
     ///
     /// `None` — the state on every platform, including `wasm32`, unless a host opts in — means the
@@ -298,13 +354,15 @@ struct LastBlock {
     loaded: Loaded,
 }
 
-/// The ceiling on compiled code: on reaching it everything is invalidated, so the code does not
-/// pile up indefinitely under heavy churn.
+/// The ceiling on compiled code: reaching it recycles native code while retaining decoded IR.
 const JIT_ARENA_LIMIT: usize = 16384;
 
 struct BlockSlot {
     tag: u64,
-    /// The compiled entry; null means this block has no JIT version and runs on the interpreter.
+    /// Entry/body/exchange are usable only in this native generation. Old raw pointers can remain
+    /// in retained IR slots after recycling; validate before returning or patching any of them.
+    native_generation: u64,
+    /// The entry for `native_generation`; null or an expired generation uses the interpreter.
     ///
     /// Sitting first in the structure is deliberate: the hot path reads only `tag`/`entry`/`count`,
     /// and those three fields share one cache line, so running a block does not have to chase
@@ -331,21 +389,32 @@ struct BlockSlot {
     /// retried every time it is passed. Uncached, code dense with conditional branches measured
     /// 3.8 MIPS — seven times slower than plain single-stepping.
     block: Option<Box<BasicBlock>>,
-    /// This block could have been compiled, but the turn's budget was exhausted (see
-    /// [`Cpu::set_compile_budget`]).
+    /// This block awaits compilation after quota exhaustion (see [`Cpu::set_compile_budget`]).
+    /// Expiration after native recycling is tracked independently by `native_generation`.
     ///
-    /// It has to be recorded: once the budget refreshes, a retranslation has to be allowed, or the
+    /// It has to be recorded: once the budget refreshes, compilation has to be allowed, or the
     /// block gets cached as "this address cannot be compiled" forever and that block runs on the
     /// interpreter from then on.
     denied: bool,
 }
 
 impl BlockSlot {
+    #[inline]
+    fn has_current_native(&self, generation: u64) -> bool {
+        self.native_generation == generation && !self.entry.is_null()
+    }
+
+    #[inline]
+    fn awaits_compilation(&self, generation: u64) -> bool {
+        self.denied || (!self.entry.is_null() && self.native_generation != generation)
+    }
+
     /// The cache entry for "this address can only be single-stepped".
     fn single_step(tag: u64) -> BlockSlot {
         BlockSlot {
             tag,
             entry: std::ptr::null(),
+            native_generation: 0,
             count: 0,
             next_pc: 0,
             body: std::ptr::null(),
@@ -970,6 +1039,7 @@ impl<M: Memory> Cpu<M> {
             scratch: Vec::with_capacity(4),
             last_block: None,
             jit_arena: Vec::new(),
+            retired_jit: Vec::new(),
             code_arena: backend::CodeArena::new(backend::MAX_ARENA_BYTES),
             jit_arena_limit: JIT_ARENA_LIMIT,
             link_sites: Vec::new(),
@@ -982,6 +1052,19 @@ impl<M: Memory> Cpu<M> {
             // The cache slots are allocated only once `run_cached` is used, so a purely
             // single-stepping host does not waste the memory
             blocks: Vec::new(),
+            occupied_block_indices: Vec::new(),
+            cached_blocks: 0,
+            compiled_blocks: 0,
+            code_cache_generation: 0,
+            native_cache_recycles: 0,
+            #[cfg(feature = "cache-profile")]
+            last_native_cache_recycle_profile: None,
+            #[cfg(feature = "cache-profile")]
+            last_native_cache_reclaim_profile: None,
+            #[cfg(feature = "cache-profile")]
+            native_compile_sequence: 0,
+            #[cfg(feature = "cache-profile")]
+            last_native_compile_profile: None,
             #[cfg(feature = "wasm-backend")]
             wasm: None,
             #[cfg(feature = "wasm-backend")]
@@ -1714,6 +1797,7 @@ impl<M: Memory> Cpu<M> {
     /// whether to retry.
     fn compile_allowed(&self) -> bool {
         self.jit_enabled
+            && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
             && match self.compile_budget {
                 None => true,
                 Some(left) => left > 0,
@@ -1750,12 +1834,16 @@ impl<M: Memory> Cpu<M> {
         self.link_sites.clear();
         // The index holds indices into `link_sites`, meaningless once the table is empty.
         self.link_index.clear();
-        for slot in &mut self.blocks {
-            *slot = None;
+        for index in self.occupied_block_indices.drain(..) {
+            self.blocks[index] = None;
         }
+        self.cached_blocks = 0;
+        self.compiled_blocks = 0;
+        self.code_cache_generation = self.code_cache_generation.wrapping_add(1);
         self.last_block = None;
         // The code pages go with the arena; any entry address left behind would dangle
         self.jit_arena.clear();
+        self.retired_jit.clear();
         // The code memory is no longer a per-block mmap but is carved out of `code_arena`; every
         // block is gone, so rewinding the cursor is safe here. **The order may not be reversed**:
         // clear the blocks first, reset after.
@@ -1768,20 +1856,129 @@ impl<M: Memory> Cpu<M> {
         }
     }
 
-    /// How many basic blocks are cached (for tests and observation).
-    pub fn cached_block_count(&self) -> usize {
-        self.blocks
-            .iter()
-            .filter(|slot| matches!(slot, Some(slot) if slot.block.is_some()))
-            .count()
+    /// Recycles native code at capacity while retaining decoded blocks.
+    fn recycle_native_code(&mut self) {
+        #[cfg(feature = "cache-profile")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "cache-profile")]
+        let mut profile = NativeCacheRecycleProfile {
+            cached_slots: self.occupied_block_indices.len(),
+            scanned_slots: if self.code_cache_generation == u64::MAX {
+                self.occupied_block_indices.len()
+            } else {
+                0
+            },
+            native_blocks: self.jit_arena.len(),
+            retired_blocks: self.retired_jit.len(),
+            link_buckets: self.link_index.len(),
+            ..Default::default()
+        };
+        // Expire every native entry logically, without scanning the retained cache slots.
+        self.last_block = None;
+        if self.code_cache_generation == u64::MAX {
+            // Prevent an ancient generation-zero pointer becoming valid again after wraparound.
+            self.invalidate_code_cache();
+        } else {
+            self.code_cache_generation += 1;
+        }
+        self.native_cache_recycles = self.native_cache_recycles.wrapping_add(1);
+        self.compiled_blocks = 0;
+        #[cfg(feature = "cache-profile")]
+        let scanned = std::time::Instant::now();
+        self.link_sites.clear();
+        self.link_index.clear();
+        #[cfg(feature = "cache-profile")]
+        let links_cleared = std::time::Instant::now();
+        // The generation guard and cleared links make all old blocks unreachable now.
+        // Moving the metadata does not execute or inspect its now-stale code pointers.
+        if self.retired_jit.is_empty() {
+            // Keep a second buffer so the new generation need not regrow its Vec in the hot path.
+            self.retired_jit.reserve(self.jit_arena.capacity());
+            std::mem::swap(&mut self.jit_arena, &mut self.retired_jit);
+        } else {
+            // Variable-size blocks may fill the code arena before the previous batch drains.
+            // Reclamation per compilation exceeds additions, so old metadata remains bounded.
+            self.retired_jit.append(&mut self.jit_arena);
+        }
+        #[cfg(feature = "cache-profile")]
+        let blocks_cleared = std::time::Instant::now();
+        self.code_arena.reset();
+        #[cfg(feature = "cache-profile")]
+        {
+            let finished = std::time::Instant::now();
+            profile.scan = scanned - started;
+            profile.links = links_cleared - scanned;
+            profile.blocks = blocks_cleared - links_cleared;
+            profile.arena = finished - blocks_cleared;
+            profile.total = finished - started;
+            self.last_native_cache_recycle_profile = Some(profile);
+        }
     }
 
-    /// How many blocks compiled to machine code successfully (for tests and observation).
+    /// How many basic blocks are cached (constant-time diagnostic).
+    pub fn cached_block_count(&self) -> usize {
+        self.cached_blocks
+    }
+
+    /// How many cache slots have compiled native code (constant-time diagnostic).
     pub fn compiled_block_count(&self) -> usize {
-        self.blocks
-            .iter()
-            .filter(|slot| matches!(slot, Some(slot) if !slot.entry.is_null()))
-            .count()
+        self.compiled_blocks
+    }
+
+    /// Native execution-memory capacity and mapping mode, without exposing host addresses.
+    pub fn native_code_memory(&self) -> (usize, bool) {
+        (self.code_arena.capacity(), self.code_arena.is_dual_mapped())
+    }
+
+    /// Native arena capacity resets since construction; explicit invalidation is excluded.
+    pub fn native_cache_recycle_count(&self) -> u64 {
+        self.native_cache_recycles
+    }
+
+    fn reclaim_retired_jit(&mut self) {
+        if self.retired_jit.is_empty() {
+            return;
+        }
+        #[cfg(feature = "cache-profile")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "cache-profile")]
+        let before = self.retired_jit.len();
+        // Bound destructor work per compilation rather than dropping a full arena at once.
+        const BATCH: usize = 8;
+        self.retired_jit
+            .truncate(self.retired_jit.len().saturating_sub(BATCH));
+        #[cfg(feature = "cache-profile")]
+        {
+            self.last_native_cache_reclaim_profile = Some(NativeCacheReclaimProfile {
+                blocks: before - self.retired_jit.len(),
+                elapsed: started.elapsed(),
+            });
+        }
+    }
+
+    #[cfg(feature = "cache-profile")]
+    pub fn last_native_cache_recycle_profile(&self) -> Option<NativeCacheRecycleProfile> {
+        self.last_native_cache_recycle_profile
+    }
+
+    #[cfg(feature = "cache-profile")]
+    pub fn retired_native_block_count(&self) -> usize {
+        self.retired_jit.len()
+    }
+
+    #[cfg(feature = "cache-profile")]
+    pub fn last_native_cache_reclaim_profile(&self) -> Option<NativeCacheReclaimProfile> {
+        self.last_native_cache_reclaim_profile
+    }
+
+    #[cfg(feature = "cache-profile")]
+    pub fn native_compile_count(&self) -> u64 {
+        self.native_compile_sequence
+    }
+
+    #[cfg(feature = "cache-profile")]
+    pub fn last_native_compile_profile(&self) -> Option<NativeCompileProfile> {
+        self.last_native_compile_profile
     }
 
     /// How many link sites are actually linked (their slot no longer points at their own epilogue),
@@ -1852,11 +2049,12 @@ impl<M: Memory> Cpu<M> {
             return;
         };
         if slot.tag == cache_tag(site.target_pc, site.thumb)
+            && slot.has_current_native(self.code_cache_generation)
             && !slot.body.is_null()
             && slot.frame == site.frame
         {
             // SAFETY: the slot is owned by a block in `jit_arena`, and `slot.body` belongs to that
-            // arena as well.
+            // arena as well. The generation check excludes retained, expired body pointers.
             unsafe { (*site.slot).store(slot.body as u64, Ordering::Relaxed) };
         }
     }
@@ -1932,6 +2130,7 @@ impl<M: Memory> Cpu<M> {
             // No instruction count is needed here: the JIT reports what it executed through the
             // difference in `state.jit_budget`, and the interpreter path takes `count` from the cache
             // slot itself.
+            let cache_generation = self.code_cache_generation;
             let loaded = match self.last_block {
                 Some(last) if last.pc == pc && last.thumb == thumb => last.loaded,
                 _ => {
@@ -1965,10 +2164,11 @@ impl<M: Memory> Cpu<M> {
             if let Some((slot, src_frame)) = pending.take()
                 && !loaded.body.is_null()
                 && loaded.frame == src_frame
+                && self.code_cache_generation == cache_generation
             {
                 // SAFETY: the slot is owned by a block in `jit_arena`; `loaded.body` belongs to the
-                // same arena, and the arena is discarded whole (`invalidate_code_cache`), so no
-                // target can dangle.
+                // same generation. The generation check rejects a pending slot if translation
+                // recycled or invalidated the code owning it.
                 unsafe { (*slot).store(pc, self.state.thumb(), loaded.body) };
             }
 
@@ -2002,8 +2202,8 @@ impl<M: Memory> Cpu<M> {
                     pending = Some((loaded.exchange, loaded.frame));
                 }
                 if self.state.fault != 0 {
-                    // The block stopped at the fault (a block keeps no per-instruction PC, so PC
-                    // reports the block start)
+                    // The block stopped at the fault. The backend supplies its recorded
+                    // instruction PC (or a block start for backends/trace shapes without it).
                     let kind = self.take_memory_fault(false);
                     self.state.materialize_lazy_flags();
                     self.state.set_pc(pc);
@@ -2041,238 +2241,272 @@ impl<M: Memory> Cpu<M> {
         (executed, Ok(()))
     }
 
-    /// Looks the block up and, on a miss, translates and (tries to) compile it. Returns the entry
-    /// address and instruction count; an empty entry means it can only be single-stepped.
+    /// Compiles an already translated block, or defers it until quota returns.
+    fn compile_cached_block(&mut self, block: &BasicBlock, thumb: bool) -> (CompiledEntry, bool) {
+        // An exhausted quota means "not compiled this turn", not "this address cannot
+        // be compiled": the former keeps `denied` so the next turn retries, the
+        // latter must not retry (it would waste a decode every turn).
+        let mut denied = false;
+        // Unsupported native targets use IR directly. In particular wasm32-unknown-unknown
+        // has no native emitter or std::time::Instant, even when cache-profile is enabled.
+        let compiled = if self.jit_enabled
+            && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+        {
+            if self.take_compile_budget() {
+                #[cfg(feature = "cache-profile")]
+                let started = std::time::Instant::now();
+                self.reclaim_retired_jit();
+                if self.jit_arena.len() >= self.jit_arena_limit {
+                    // Recycle before compiling so the new entry belongs to the new generation.
+                    self.recycle_native_code();
+                }
+                // The flat windows are the memory implementation's business; without
+                // any, the callback path is used. The pointers must stay valid while
+                // the block lives, which is `Memory::fast_window`'s contract.
+                let windows = if self.fastmem_enabled {
+                    self.memory.fast_windows()
+                } else {
+                    [None; crate::memory::MAX_WINDOWS]
+                };
+                // Running out of code memory also means recycle-then-compile, for
+                // the same reason as the block ceiling: once the arena is reset, the
+                // entries compiled before it point at positions that will be
+                // overwritten.
+                if self.code_arena.remaining() < crate::backend::MIN_BLOCK_ROOM {
+                    self.recycle_native_code();
+                }
+                #[cfg(feature = "cache-profile")]
+                let prepared = std::time::Instant::now();
+                let mut trace = if self.x64_options.x64_dispatch_tables
+                    && matches!(block.ops.last(), Some(IrOp::BranchConditional { .. }))
+                {
+                    translate_dispatch_trace(&mut self.memory, block, thumb).map(|parts| {
+                        parts.map(|(index, targets)| X64Trace::Dispatch { index, targets })
+                    })
+                } else {
+                    Ok(None)
+                };
+                if matches!(trace, Ok(None)) {
+                    trace = if self.x64_options.fuse_native_div_returns
+                        && self.x64_options.native_x64_div
+                    {
+                        translate_native_div_trace(&mut self.memory, block, thumb, self.x64_options)
+                            .map(|parts| parts.map(X64Trace::NativeDiv))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                if matches!(trace, Ok(None)) {
+                    trace = if self.x64_options.fuse_fallthrough
+                        && matches!(block.ops.last(), Some(IrOp::BranchConditional { .. }))
+                    {
+                        translate_fallthrough_trace(&mut self.memory, block, thumb).map(|parts| {
+                            let eligible = parts.len() > 1
+                                && parts
+                                    .iter()
+                                    .any(|part| part.ops.iter().any(crate::ir::facts::may_fault));
+                            eligible.then_some(X64Trace::Fallthrough(parts))
+                        })
+                    } else if self.x64_options.fuse_call_returns {
+                        translate_call_return_trace(&mut self.memory, block, thumb)
+                            .map(|parts| parts.map(X64Trace::CallReturn))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                if matches!(trace, Ok(None)) && self.x64_options.x64_jump_through {
+                    trace = translate_jump_through_trace(&mut self.memory, block, thumb)
+                        .map(|parts| parts.map(X64Trace::JumpThrough));
+                }
+                if self.state.fault != 0 {
+                    // Speculative successor translation must not move a fetch fault
+                    // ahead of the current block's execution or an untaken branch.
+                    let _ = self.take_memory_fault(true);
+                    trace = Ok(None);
+                }
+                #[cfg(feature = "cache-profile")]
+                let traced = std::time::Instant::now();
+                let compiled = match trace {
+                    Ok(Some(X64Trace::Dispatch { index, targets })) => {
+                        backend::compile_dispatch::<M>(
+                            block,
+                            index,
+                            &targets,
+                            thumb,
+                            windows,
+                            &mut self.code_arena,
+                            self.x64_options,
+                        )
+                    }
+                    Ok(Some(X64Trace::Fallthrough(parts))) => {
+                        backend::compile_with_fallthrough_trace::<M>(
+                            &parts.iter().collect::<Vec<_>>(),
+                            thumb,
+                            windows,
+                            &mut self.code_arena,
+                            self.x64_options,
+                        )
+                    }
+                    Ok(Some(X64Trace::NativeDiv(parts))) => backend::compile_with_trace::<M>(
+                        &parts.iter().collect::<Vec<_>>(),
+                        thumb,
+                        windows,
+                        &mut self.code_arena,
+                        self.x64_options,
+                    ),
+                    Ok(Some(X64Trace::CallReturn(mut parts))) => {
+                        if self.x64_options.unroll_fused_call_selfloops {
+                            unroll_call_return_trace(&mut parts);
+                        }
+                        backend::compile_with_trace::<M>(
+                            &parts.iter().collect::<Vec<_>>(),
+                            thumb,
+                            windows,
+                            &mut self.code_arena,
+                            self.x64_options,
+                        )
+                    }
+                    Ok(Some(X64Trace::JumpThrough(parts))) => {
+                        backend::compile_with_jump_through::<M>(
+                            &parts.iter().collect::<Vec<_>>(),
+                            thumb,
+                            windows,
+                            &mut self.code_arena,
+                            self.x64_options,
+                        )
+                    }
+                    Ok(None) => backend::compile_with_options::<M>(
+                        block,
+                        thumb,
+                        windows,
+                        &mut self.code_arena,
+                        self.x64_options,
+                    ),
+                    Err(_) => None,
+                };
+                #[cfg(feature = "cache-profile")]
+                let emitted = std::time::Instant::now();
+                #[cfg(feature = "cache-profile")]
+                let backend_profile = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        compiled
+                            .as_ref()
+                            .and_then(|_| backend::x64::last_emit_profile())
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        None
+                    }
+                };
+                let entry = match compiled {
+                    Some(jit) => self.register_compiled(jit),
+                    None => CompiledEntry::NONE,
+                };
+                #[cfg(feature = "cache-profile")]
+                {
+                    let finished = std::time::Instant::now();
+                    self.native_compile_sequence += 1;
+                    self.last_native_compile_profile = Some(NativeCompileProfile {
+                        sequence: self.native_compile_sequence,
+                        guest_pc: block.start_pc,
+                        produced_code: !entry.entry.is_null(),
+                        prepare: prepared - started,
+                        trace: traced - prepared,
+                        emit: emitted - traced,
+                        register: finished - emitted,
+                        total: finished - started,
+                        backend: backend_profile,
+                    });
+                }
+                entry
+            } else {
+                denied = true;
+                CompiledEntry::NONE
+            }
+        } else {
+            CompiledEntry::NONE
+        };
+        (compiled, denied)
+    }
+
+    /// Replaces a cache slot and maintains diagnostic counts outside the execution hot path.
+    fn replace_block_slot(&mut self, index: usize, slot: BlockSlot) {
+        if let Some(old) = &self.blocks[index] {
+            self.cached_blocks -= usize::from(old.block.is_some());
+            self.compiled_blocks -= usize::from(old.has_current_native(self.code_cache_generation));
+        } else {
+            self.occupied_block_indices.push(index);
+        }
+        self.cached_blocks += usize::from(slot.block.is_some());
+        self.compiled_blocks += usize::from(slot.has_current_native(self.code_cache_generation));
+        self.blocks[index] = Some(slot);
+    }
+
+    /// Looks up IR and compiles deferred blocks without translating them again.
     fn lookup_or_translate(&mut self, pc: u32, thumb: bool) -> Result<Loaded, ExceptionKind> {
         let index = cache_index(pc, thumb);
         let tag = cache_tag(pc, thumb);
-
-        {
-            // A block blocked by the quota counts as a hit: it is already decoded and runs
-            // interpreted, it just has no machine code yet. But once the quota is back it has to be
-            // treated as a miss so it can catch up on compilation — otherwise "not compiled this
-            // turn" would turn into "never compiled".
-            let hit = matches!(
-                &self.blocks[index],
-                Some(slot) if slot.tag == tag && !(slot.denied && self.compile_allowed())
-            );
-            if !hit {
+        let hit = matches!(&self.blocks[index], Some(slot) if slot.tag == tag);
+        let retry = hit
+            && self.blocks[index]
+                .as_ref()
+                .is_some_and(|slot| slot.awaits_compilation(self.code_cache_generation))
+            && self.compile_allowed();
+        if !hit || retry {
+            let block = if retry {
+                // Own the existing Box across compilation, which may recycle the native arena.
+                let slot = self.blocks[index]
+                    .replace(BlockSlot::single_step(tag))
+                    .expect("matching deferred slot");
+                self.cached_blocks -= usize::from(slot.block.is_some());
+                self.compiled_blocks -=
+                    usize::from(slot.has_current_native(self.code_cache_generation));
+                slot.block.expect("a deferred slot has translated IR")
+            } else {
                 let translated = block::translate(&mut self.memory, pc, thumb);
                 if self.state.fault != 0 {
-                    // A fetch hit an unmapped address: what the translation read is garbage and must
-                    // not be decoded
                     let kind = self.take_memory_fault(true);
                     self.state.set_pc(pc);
                     return Err(kind);
                 }
                 match translated.map_err(ExceptionKind::UnsupportedInstruction)? {
                     Translation::SingleStep => {
-                        self.blocks[index] = Some(BlockSlot::single_step(tag));
+                        self.replace_block_slot(index, BlockSlot::single_step(tag));
                         return Ok(Loaded::INTERPRETED);
                     }
-                    Translation::Block(block) => {
-                        // An exhausted quota means "not compiled this turn", not "this address cannot
-                        // be compiled": the former keeps `denied` so the next turn retries, the
-                        // latter must not retry (it would waste a decode every turn).
-                        let mut denied = false;
-                        let compiled = if self.jit_enabled {
-                            if self.take_compile_budget() {
-                                if self.jit_arena.len() >= self.jit_arena_limit {
-                                    // Invalidate before compiling: the new block must not be pushed
-                                    // into the arena and then released along with it, or the returned
-                                    // entry would point into executable memory that has been freed.
-                                    // Invalidation also sets every link slot back to "unlinked", so
-                                    // no jump target dangles.
-                                    self.invalidate_code_cache();
-                                }
-                                // The flat windows are the memory implementation's business; without
-                                // any, the callback path is used. The pointers must stay valid while
-                                // the block lives, which is `Memory::fast_window`'s contract.
-                                let windows = if self.fastmem_enabled {
-                                    self.memory.fast_windows()
-                                } else {
-                                    [None; crate::memory::MAX_WINDOWS]
-                                };
-                                // Running out of code memory also means invalidate-then-compile, for
-                                // the same reason as the block ceiling: once the arena is reset, the
-                                // entries compiled before it point at positions that will be
-                                // overwritten.
-                                if self.code_arena.remaining() < crate::backend::MIN_BLOCK_ROOM {
-                                    self.invalidate_code_cache();
-                                }
-                                let mut trace = if self.x64_options.x64_dispatch_tables
-                                    && matches!(
-                                        block.ops.last(),
-                                        Some(IrOp::BranchConditional { .. })
-                                    ) {
-                                    translate_dispatch_trace(&mut self.memory, &block, thumb).map(
-                                        |parts| {
-                                            parts.map(|(index, targets)| X64Trace::Dispatch {
-                                                index,
-                                                targets,
-                                            })
-                                        },
-                                    )
-                                } else {
-                                    Ok(None)
-                                };
-                                if matches!(trace, Ok(None)) {
-                                    trace = if self.x64_options.fuse_native_div_returns
-                                        && self.x64_options.native_x64_div
-                                    {
-                                        translate_native_div_trace(
-                                            &mut self.memory,
-                                            &block,
-                                            thumb,
-                                            self.x64_options,
-                                        )
-                                        .map(|parts| parts.map(X64Trace::NativeDiv))
-                                    } else {
-                                        Ok(None)
-                                    };
-                                }
-                                if matches!(trace, Ok(None)) {
-                                    trace = if self.x64_options.fuse_fallthrough
-                                        && matches!(
-                                            block.ops.last(),
-                                            Some(IrOp::BranchConditional { .. })
-                                        ) {
-                                        translate_fallthrough_trace(&mut self.memory, &block, thumb)
-                                            .map(|parts| {
-                                                let eligible = parts.len() > 1
-                                                    && parts.iter().any(|part| {
-                                                        part.ops
-                                                            .iter()
-                                                            .any(crate::ir::facts::may_fault)
-                                                    });
-                                                eligible.then_some(X64Trace::Fallthrough(parts))
-                                            })
-                                    } else if self.x64_options.fuse_call_returns {
-                                        translate_call_return_trace(&mut self.memory, &block, thumb)
-                                            .map(|parts| parts.map(X64Trace::CallReturn))
-                                    } else {
-                                        Ok(None)
-                                    };
-                                }
-                                if matches!(trace, Ok(None)) && self.x64_options.x64_jump_through {
-                                    trace = translate_jump_through_trace(
-                                        &mut self.memory,
-                                        &block,
-                                        thumb,
-                                    )
-                                    .map(|parts| parts.map(X64Trace::JumpThrough));
-                                }
-                                if self.state.fault != 0 {
-                                    // Speculative successor translation must not move a fetch fault
-                                    // ahead of the current block's execution or an untaken branch.
-                                    let _ = self.take_memory_fault(true);
-                                    trace = Ok(None);
-                                }
-                                let compiled = match trace {
-                                    Ok(Some(X64Trace::Dispatch { index, targets })) => {
-                                        backend::compile_dispatch::<M>(
-                                            &block,
-                                            index,
-                                            &targets,
-                                            thumb,
-                                            windows,
-                                            &mut self.code_arena,
-                                            self.x64_options,
-                                        )
-                                    }
-                                    Ok(Some(X64Trace::Fallthrough(parts))) => {
-                                        backend::compile_with_fallthrough_trace::<M>(
-                                            &parts.iter().collect::<Vec<_>>(),
-                                            thumb,
-                                            windows,
-                                            &mut self.code_arena,
-                                            self.x64_options,
-                                        )
-                                    }
-                                    Ok(Some(X64Trace::NativeDiv(parts))) => {
-                                        backend::compile_with_trace::<M>(
-                                            &parts.iter().collect::<Vec<_>>(),
-                                            thumb,
-                                            windows,
-                                            &mut self.code_arena,
-                                            self.x64_options,
-                                        )
-                                    }
-                                    Ok(Some(X64Trace::CallReturn(mut parts))) => {
-                                        if self.x64_options.unroll_fused_call_selfloops {
-                                            unroll_call_return_trace(&mut parts);
-                                        }
-                                        backend::compile_with_trace::<M>(
-                                            &parts.iter().collect::<Vec<_>>(),
-                                            thumb,
-                                            windows,
-                                            &mut self.code_arena,
-                                            self.x64_options,
-                                        )
-                                    }
-                                    Ok(Some(X64Trace::JumpThrough(parts))) => {
-                                        backend::compile_with_jump_through::<M>(
-                                            &parts.iter().collect::<Vec<_>>(),
-                                            thumb,
-                                            windows,
-                                            &mut self.code_arena,
-                                            self.x64_options,
-                                        )
-                                    }
-                                    Ok(None) => backend::compile_with_options::<M>(
-                                        &block,
-                                        thumb,
-                                        windows,
-                                        &mut self.code_arena,
-                                        self.x64_options,
-                                    ),
-                                    Err(_) => None,
-                                };
-                                match compiled {
-                                    Some(jit) => self.register_compiled(jit),
-                                    None => CompiledEntry::NONE,
-                                }
-                            } else {
-                                denied = true;
-                                CompiledEntry::NONE
-                            }
-                        } else {
-                            CompiledEntry::NONE
-                        };
-                        self.blocks[index] = Some(BlockSlot {
-                            tag,
-                            entry: compiled.entry,
-                            count: block.instruction_count,
-                            next_pc: block.next_pc,
-                            body: compiled.body,
-                            frame: compiled.frame,
-                            exchange: compiled.exchange,
-                            block: Some(Box::new(block)),
-                            denied,
-                        });
-                    }
+                    Translation::Block(block) => Box::new(block),
                 }
-            }
-
-            match &self.blocks[index] {
-                Some(slot) => {
-                    // `RYNARMIC_TRACE_PC`: hand the one-instruction block to `run_interpreted`
-                    // rather than to its compiled entry, which is the only place a per-instruction
-                    // register line can be printed from. The block is still cached and compiled as
-                    // usual, so nothing outside the window changes.
-                    if crate::trace::covers(pc) {
-                        return Ok(Loaded::INTERPRETED);
-                    }
-                    Ok(Loaded {
-                        entry: slot.entry,
-                        body: slot.body,
-                        frame: slot.frame,
-                        exchange: slot.exchange,
-                    })
-                }
-                None => unreachable!("the cache slot was just filled"),
-            }
+            };
+            let (compiled, denied) = self.compile_cached_block(&block, thumb);
+            self.replace_block_slot(
+                index,
+                BlockSlot {
+                    tag,
+                    entry: compiled.entry,
+                    native_generation: self.code_cache_generation,
+                    count: block.instruction_count,
+                    next_pc: block.next_pc,
+                    body: compiled.body,
+                    frame: compiled.frame,
+                    exchange: compiled.exchange,
+                    block: Some(block),
+                    denied,
+                },
+            );
         }
+        let slot = self.blocks[index]
+            .as_ref()
+            .expect("the cache slot was just filled");
+        if crate::trace::covers(pc) || !slot.has_current_native(self.code_cache_generation) {
+            return Ok(Loaded::INTERPRETED);
+        }
+        Ok(Loaded {
+            entry: slot.entry,
+            body: slot.body,
+            frame: slot.frame,
+            exchange: slot.exchange,
+        })
     }
 
     /// Interprets one block (or a single step).
@@ -2383,6 +2617,278 @@ impl<M: Memory> Cpu<M> {
 mod tests {
     use super::*;
     use crate::memory::SimpleMemory;
+
+    struct FetchCountingMemory {
+        inner: SimpleMemory,
+        fetches: usize,
+    }
+
+    fn retirement_test_cpu() -> Cpu<SimpleMemory> {
+        let mut memory = SimpleMemory::new(0, 0x1000);
+        for index in 0..32u32 {
+            let pc = index * 4;
+            let target = ((index + 1) % 32) * 4;
+            let offset = target.wrapping_sub(pc + 8) >> 2;
+            memory.write_u32(pc, 0xEA00_0000 | (offset & 0x00FF_FFFF));
+        }
+        let mut cpu = Cpu::new(memory);
+        cpu.set_jit_arena_limit(16);
+        cpu.run_cached(17).unwrap();
+        assert_eq!(cpu.retired_jit.len(), 16);
+        assert_eq!(cpu.jit_arena.len(), 1);
+        cpu
+    }
+
+    #[cfg(feature = "cache-profile")]
+    #[test]
+    fn compilation_profile_distinguishes_attempts_from_deferred_and_cached_runs() {
+        let mut memory = SimpleMemory::new(0, 0x100);
+        memory.write_u32(0, 0xEAFF_FFFE);
+        let mut cpu = Cpu::new(memory);
+        cpu.set_compile_budget(Some(0));
+        cpu.run_cached(1).unwrap();
+        assert_eq!(cpu.native_compile_count(), 0);
+        assert!(cpu.last_native_compile_profile().is_none());
+
+        cpu.set_compile_budget(Some(1));
+        cpu.run_cached(1).unwrap();
+        let profile = cpu.last_native_compile_profile().unwrap();
+        assert_eq!(profile.sequence, 1);
+        assert_eq!(profile.guest_pc, 0);
+        assert!(profile.produced_code);
+        assert_eq!(
+            profile.prepare + profile.trace + profile.emit + profile.register,
+            profile.total
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let backend = profile.backend.unwrap();
+            assert_eq!(backend.guest_pc, profile.guest_pc);
+            assert!(backend.code_bytes > 0);
+            assert_eq!(
+                backend.setup
+                    + backend.instructions
+                    + backend.finalize
+                    + backend.commit
+                    + backend.finish,
+                backend.total
+            );
+        }
+        cpu.run_cached(100).unwrap();
+        assert_eq!(cpu.native_compile_count(), 1);
+        assert_eq!(cpu.last_native_compile_profile().unwrap().sequence, 1);
+    }
+
+    #[test]
+    fn retired_native_metadata_is_reclaimed_in_bounded_batches() {
+        let mut cpu = retirement_test_cpu();
+        cpu.run_cached(1).unwrap();
+        assert_eq!(cpu.retired_jit.len(), 8);
+        cpu.run_cached(1).unwrap();
+        assert!(cpu.retired_jit.is_empty());
+        assert_eq!(cpu.state.pc(), 19 * 4);
+        cpu.invalidate_code_cache();
+        assert!(cpu.retired_jit.is_empty());
+        assert!(cpu.jit_arena.is_empty());
+        assert_eq!(cpu.compiled_block_count(), 0);
+        assert_eq!(cpu.cached_block_count(), 0);
+    }
+
+    #[test]
+    fn recycling_before_retirement_finishes_keeps_old_metadata_bounded() {
+        let mut cpu = retirement_test_cpu();
+        // Simulate the code arena filling sooner in the next generation.
+        cpu.jit_arena_limit = 1;
+        cpu.run_cached(1).unwrap();
+        assert_eq!(cpu.retired_jit.len(), 9); // 16 - batch(8) + one old active block
+        for step in 0..100 {
+            cpu.run_cached(1).unwrap();
+            assert!(cpu.retired_jit.len() <= 16);
+            assert_eq!(cpu.jit_arena.len(), 1);
+            assert_eq!(cpu.compiled_block_count(), 1);
+            assert_eq!(cpu.state.pc(), ((19 + step) % 32) * 4);
+        }
+        cpu.invalidate_code_cache();
+        assert!(cpu.retired_jit.is_empty());
+        assert!(cpu.jit_arena.is_empty());
+    }
+
+    impl Memory for FetchCountingMemory {
+        fn read_u8(&mut self, addr: u32) -> u8 {
+            self.inner.read_u8(addr)
+        }
+        fn write_u8(&mut self, addr: u32, value: u8) {
+            self.inner.write_u8(addr, value);
+        }
+        fn read_u32(&mut self, addr: u32) -> u32 {
+            self.fetches += 1;
+            self.inner.read_u32(addr)
+        }
+    }
+
+    #[test]
+    fn deferred_compilation_reuses_ir_without_fetching_again() {
+        let mut inner = SimpleMemory::new(0, 0x100);
+        inner.write_words(0, &[0xEAFF_FFFE]); // b .
+        let mut cpu = Cpu::new(FetchCountingMemory { inner, fetches: 0 });
+        cpu.set_compile_budget(Some(0));
+        cpu.run_cached(1).unwrap();
+        assert_eq!(cpu.cached_block_count(), 1);
+        assert_eq!(cpu.compiled_block_count(), 0);
+        let fetches = cpu.memory.fetches;
+        let original = cpu.blocks[cache_index(0, false)]
+            .as_ref()
+            .unwrap()
+            .block
+            .as_deref()
+            .unwrap() as *const BasicBlock;
+        cpu.set_compile_budget(Some(1));
+        cpu.run_cached(1).unwrap();
+        assert_eq!(
+            cpu.memory.fetches, fetches,
+            "compilation must not fetch the block again"
+        );
+        assert_eq!(cpu.compile_budget(), Some(0));
+        assert_eq!(cpu.compiled_block_count(), 1);
+        let reused = cpu.blocks[cache_index(0, false)]
+            .as_ref()
+            .unwrap()
+            .block
+            .as_deref()
+            .unwrap() as *const BasicBlock;
+        assert_eq!(original, reused, "reuse the existing allocation");
+        cpu.invalidate_code_cache();
+        assert_eq!(cpu.cached_block_count(), 0);
+        assert_eq!(cpu.compiled_block_count(), 0);
+    }
+
+    #[test]
+    fn expired_native_entries_fall_back_to_ir_until_compilation_quota_returns() {
+        let mut inner = SimpleMemory::new(0, 0x200);
+        inner.write_words(0, &[0xE3A0_0007, 0xEAFF_FFFE]); // mov r0,#7; b .
+        inner.write_words(0x100, &[0xE3A0_0009, 0xEAFF_FFFE]); // mov r0,#9; b .
+        let mut cpu = Cpu::new(FetchCountingMemory { inner, fetches: 0 });
+        cpu.set_jit_arena_limit(1);
+        cpu.run_cached(2).unwrap();
+        let old_generation = cpu.code_cache_generation;
+        cpu.state.set_pc(0x100);
+        cpu.run_cached(2).unwrap();
+        assert_ne!(old_generation, cpu.code_cache_generation);
+        assert!(
+            !cpu.blocks[cache_index(0, false)]
+                .as_ref()
+                .unwrap()
+                .has_current_native(cpu.code_cache_generation)
+        );
+        let fetches = cpu.memory.fetches;
+        cpu.set_compile_budget(Some(0));
+        cpu.state.set_pc(0);
+        cpu.run_cached(2).unwrap();
+        assert_eq!(
+            cpu.state.reg(0),
+            7,
+            "expired code must not enter the overwritten arena"
+        );
+        assert_eq!(cpu.memory.fetches, fetches);
+        assert_eq!(cpu.cached_block_count(), 2);
+        assert_eq!(cpu.compiled_block_count(), 1);
+        cpu.set_compile_budget(Some(1));
+        cpu.state.set_pc(0);
+        cpu.run_cached(2).unwrap();
+        assert_eq!(cpu.state.reg(0), 7);
+        assert_eq!(cpu.memory.fetches, fetches);
+        assert_eq!(cpu.compiled_block_count(), 1);
+        assert_eq!(cpu.compile_budget(), Some(0));
+    }
+
+    #[test]
+    fn reverse_linking_rejects_expired_target_bodies() {
+        let mut memory = SimpleMemory::new(0, 0x200);
+        memory.write_words(0, &[0xE280_0001, 0xEA00_003D]); // add r0,#1; b 0x100
+        memory.write_words(0x100, &[0xE281_1001, 0xEAFF_FFBD]); // add r1,#1; b 0
+        let mut cpu = Cpu::new(memory);
+        cpu.set_jit_arena_limit(1);
+        cpu.run_cached(4).unwrap();
+        assert_eq!(cpu.state.pc(), 0);
+        assert_eq!(
+            cpu.linked_site_count(),
+            0,
+            "old targets cannot be backpatched"
+        );
+        cpu.run_cached(40).unwrap();
+        assert_eq!(cpu.state.pc(), 0);
+        assert_eq!(cpu.state.reg(0), 11);
+        assert_eq!(cpu.state.reg(1), 11);
+        assert_eq!(cpu.compiled_block_count(), 1);
+        assert_eq!(cpu.linked_site_count(), 0);
+    }
+
+    #[test]
+    fn native_generation_wrap_discards_ancient_cache_entries() {
+        let mut memory = SimpleMemory::new(0, 0x200);
+        memory.write_words(0, &[0xEAFF_FFFE]);
+        memory.write_words(0x100, &[0xEAFF_FFFE]);
+        let mut cpu = Cpu::new(memory);
+        cpu.set_jit_arena_limit(1);
+        cpu.code_cache_generation = u64::MAX;
+        cpu.run_cached(1).unwrap();
+        // Simulate an IR slot left from generation zero while the counter approaches wrap.
+        cpu.blocks[cache_index(0, false)]
+            .as_mut()
+            .unwrap()
+            .native_generation = 0;
+        cpu.state.set_pc(0x100);
+        cpu.run_cached(1).unwrap();
+        assert_eq!(cpu.code_cache_generation, 0);
+        assert!(cpu.blocks[cache_index(0, false)].is_none());
+        assert_eq!(cpu.cached_block_count(), 1);
+        assert_eq!(cpu.compiled_block_count(), 1);
+    }
+
+    #[test]
+    fn capacity_recycling_retains_ir_and_discards_pending_exchange_slots() {
+        let mut inner = SimpleMemory::new(0, 0x200);
+        inner.write_words(0, &[0xE280_0001, 0xE12F_FF11]); // add r0, #1; bx r1
+        inner.write_words(0x100, &[0xE283_3001, 0xE12F_FF12]); // add r3, #1; bx r2
+        let mut cpu = Cpu::new(FetchCountingMemory { inner, fetches: 0 });
+        cpu.set_jit_arena_limit(1);
+        cpu.state.set_reg(1, 0x100);
+        cpu.set_compile_budget(Some(0));
+        cpu.run_cached(4).unwrap();
+        assert_eq!(cpu.cached_block_count(), 2);
+        let fetches = cpu.memory.fetches;
+        cpu.set_compile_budget(None);
+        cpu.run_cached(100).unwrap();
+        assert_eq!(cpu.memory.fetches, fetches);
+        assert_eq!(cpu.state.reg(0), 26);
+        assert_eq!(cpu.state.reg(3), 26);
+        assert_eq!(cpu.state.pc(), 0);
+        assert_eq!(cpu.cached_block_count(), 2);
+        assert_eq!(cpu.compiled_block_count(), 1);
+        assert!(cpu.native_cache_recycle_count() > 1);
+        let recycles = cpu.native_cache_recycle_count();
+        cpu.invalidate_code_cache();
+        assert_eq!(cpu.cached_block_count(), 0);
+        assert_eq!(cpu.compiled_block_count(), 0);
+        assert_eq!(cpu.native_cache_recycle_count(), recycles);
+    }
+
+    #[test]
+    fn diagnostic_counts_account_for_cache_slot_collisions() {
+        let mut memory = SimpleMemory::new(0, 0x50000);
+        for pc in [0, 0x40004] {
+            memory.write_words(pc, &[0xEAFF_FFFE]);
+        }
+        assert_eq!(cache_index(0, false), cache_index(0x40004, false));
+        let mut cpu = Cpu::new(memory);
+        cpu.set_jit_arena_limit(1);
+        for pc in [0, 0x40004, 0, 0x40004] {
+            cpu.state.set_pc(pc);
+            cpu.run_cached(1).unwrap();
+            assert_eq!(cpu.cached_block_count(), 1);
+            assert_eq!(cpu.compiled_block_count(), 1);
+        }
+    }
 
     #[test]
     fn recognizes_call_return_self_loop() {

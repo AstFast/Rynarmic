@@ -10,6 +10,27 @@ use rynarmic::{Cpsr, Cpu};
 
 const CODE: u32 = 0x1000;
 
+#[test]
+fn cold_exchange_to_guest_zero_does_not_jump_through_an_empty_native_slot() {
+    let make = || {
+        let mut c = cpu_with(&[0xe12f_ff11]); // bx r1; guest r1 is zero
+        c.memory.write_words(0, &[0xe3a0_0009, 0xeaff_fffe]);
+        c
+    };
+    let mut expected = make();
+    expected.run(3).unwrap();
+    let mut actual = make();
+    actual.set_jit_enabled(true);
+    for _ in 0..3 {
+        actual.state.set_pc(CODE);
+        actual.invalidate_code_cache();
+        assert_eq!(actual.run_cached(3).unwrap(), 3);
+        assert_eq!(actual.state.r, expected.state.r);
+        assert_eq!(actual.state.cpsr.bits(), expected.state.cpsr.bits());
+        assert!(actual.compiled_block_count() > 0);
+    }
+}
+
 fn cpu_with(words: &[u32]) -> Cpu<SimpleMemory> {
     let mut memory = SimpleMemory::new(0, 0x4000);
     memory.write_words(CODE, words);

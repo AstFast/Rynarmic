@@ -202,3 +202,40 @@ fn null_handles_are_safe() {
         ryn_free(std::ptr::null_mut());
     }
 }
+
+#[test]
+fn reads_past_address_space_do_not_wrap_into_low_memory() {
+    unsafe {
+        let handle = ryn_new(16);
+        let source = [1u8, 2, 3, 4];
+        ryn_load(handle, 0, source.as_ptr(), 4);
+        let mut out = [0xAA; 8];
+        assert_eq!(ryn_read(handle, u32::MAX - 3, out.as_mut_ptr(), 8), 0);
+        assert_eq!(out, [0; 8]);
+        assert_eq!(ryn_load(handle, u32::MAX - 1, source.as_ptr(), 4), 0);
+        assert_eq!(ryn_read(handle, 0, out.as_mut_ptr(), 4), 4);
+        assert_eq!(&out[..4], &source);
+        ryn_free(handle);
+    }
+}
+
+#[test]
+fn bulk_transfers_clip_both_edges_and_support_overlapping_guest_buffers() {
+    unsafe {
+        let handle = ryn_new_at(0x1000, 8);
+        let source = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(ryn_load(handle, 0x1000, source.as_ptr(), 8), 8);
+        let mut out = [0xAA; 12];
+        assert_eq!(ryn_read(handle, 0xFFE, out.as_mut_ptr(), 12), 8);
+        assert_eq!(out, [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0]);
+        let ptr = ryn_memory_ptr(handle);
+        assert_eq!(ryn_load(handle, 0x1002, ptr, 6), 6);
+        assert_eq!(ryn_read(handle, 0x1000, out.as_mut_ptr(), 8), 8);
+        assert_eq!(&out[..8], &[1, 2, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(ryn_read(handle, 0xFFE, ptr, 8), 6);
+        assert_eq!(ryn_read(handle, 0x1000, out.as_mut_ptr(), 8), 8);
+        assert_eq!(&out[..8], &[0, 0, 1, 2, 1, 2, 3, 4]);
+        assert_eq!(ryn_load(handle, 0x1006, source.as_ptr(), 8), 2);
+        ryn_free(handle);
+    }
+}

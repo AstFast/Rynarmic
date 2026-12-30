@@ -67,6 +67,15 @@ require(exception[2] === 0x123, `swi imm=0x${exception[2].toString(16)}`);
 e.ryn_reset(handle);
 require(u32(e.ryn_pc(handle)) === 0, 'reset pc');
 const compiledBlocks = u32(e.ryn_compiled_blocks(handle));
+// Crossing the guest address-space boundary must not read low guest RAM.
+mem()[guest] = 0x5a;
+mem().fill(0xaa, scratch, scratch + 8);
+require(u32(e.ryn_read(handle, 0xfffffffc, scratch, 8)) === 0, 'read wrapped');
+require(mem().subarray(scratch, scratch + 8).every((byte) => byte === 0), 'read zero-fill');
+// wasm32 uses 32-bit usize: a wide fetch at UINT32_MAX must not overflow its slice end.
+e.ryn_set_pc(handle, 0xffffffff);
+e.ryn_run(handle, 1n);
+
 e.ryn_free(handle);
 
 console.log(

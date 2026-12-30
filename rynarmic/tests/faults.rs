@@ -327,6 +327,22 @@ fn read_fault_interpreter_stops_at_the_instruction() {
     assert_eq!(cpu.state.reg(0), 0, "a failed read must not write r0");
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn thumb_native_fault_reports_the_memory_instruction_after_a_prefix() {
+    // movs r2,#7; ldr r0,[r1,#12]; adds r2,#1; b .
+    let mut cpu = cpu_with(&[0x68c8_2207, 0xe7fe_3201]);
+    cpu.state.cpsr.set_t(true);
+    cpu.state.set_reg(1, 0);
+    cpu.set_jit_enabled(true);
+    let (addr, kind) = expect_fault(cpu.run_cached(8));
+    assert_eq!(addr, 12);
+    assert_eq!(kind, AccessKind::Read);
+    assert_eq!(cpu.state.pc(), CODE + 2);
+    assert_eq!(cpu.state.reg(2), 7);
+    assert!(cpu.compiled_block_count() > 0);
+}
+
 /// A write to an unmapped address: the JIT path must stop too, rather than dropping the write and carrying on.
 #[test]
 fn write_fault_stops_the_jit_block() {
@@ -349,8 +365,12 @@ fn write_fault_stops_the_jit_block() {
     );
     assert_eq!(
         cpu.state.pc(),
-        CODE,
-        "the JIT reports the block-start PC (a block keeps no per-instruction PC)"
+        if cfg!(target_arch = "aarch64") {
+            CODE + 4
+        } else {
+            CODE
+        },
+        "AArch64 uses the instruction mapping; other backends retain the block-start PC"
     );
 }
 

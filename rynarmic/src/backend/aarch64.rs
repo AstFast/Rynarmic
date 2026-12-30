@@ -2,16 +2,16 @@
 //!
 //! ARM64 host counterpart of the x64 backend: same IR, same block-cache driver, A64 machine code.
 //!
-//! Representation differs from x64 in one large way: **flags live in the CPSR word in `w21`,
-//! updated eagerly**, and a conditional point restores them with `msr nzcv, x21`. On AArch64 the
+//! Flags are published in the CPSR word in `w21`; eligible blocks may temporarily keep NZCV
+//! in PSTATE until a leaving edge materializes it (see `EXIT_LAZY`). On AArch64 the
 //! PSTATE NZCV bits sit at exactly the same positions as the CPSR's (31..28) and mean the same
 //! thing, including "C = carry out" for `ADDS/SUBS`, so there is no x86-style inversion anywhere.
-//! That removes the lazy-descriptor machinery entirely: `ADC/SBC` do `msr nzcv; adc`, and `Bcc`
-//! is `msr nzcv; b.cond`.
+//! That avoids x64's lazy-descriptor representation: `ADC/SBC` and `Bcc` restore PSTATE from
+//! the CPSR word whenever PSTATE does not already contain the guest flags.
 //!
 //! This version is deliberately conservative: any operation it cannot emit exactly keeps the
-//! whole block on the interpreter (`is_supported`). There is no block linking yet; every
-//! terminator returns to the driver with the new PC in `w0`.
+//! whole block on the interpreter (`is_supported`). Compatible blocks link through their body
+//! entries while sharing the register cache; unlinked exits return the next PC in `w0`.
 
 use crate::backend::code_arena::CodeArena;
 use crate::block::BasicBlock;
@@ -211,22 +211,6 @@ unsafe extern "C" fn jit_write_u32<M: Memory>(memory: *mut u8, addr: u32, value:
     unsafe { (*(memory as *mut M)).write_u32(addr, value) }
 }
 
-/// Register-controlled shifts are rare enough that correctness wins over a call: this returns
-/// `value | carry << 32` using the interpreter's own `shift_c`, so the two paths cannot drift.
-unsafe extern "C" fn shift_bridge(value: u32, shift: u32, amount: u32, carry_in: u32) -> u64 {
-    let shift = match shift {
-        0 => ShiftType::Lsl,
-        1 => ShiftType::Lsr,
-        2 => ShiftType::Asr,
-        3 => ShiftType::Ror,
-        _ => ShiftType::Rrx,
-    };
-    // The interpreter masks the register to 8 bits and treats zero as "no shift, keep C".
-    let amount = amount & 0xFF;
-    let (value, carry) = crate::common::bits::shift_c(value, shift, amount, carry_in != 0);
-    u64::from(value) | (u64::from(carry) << 32)
-}
-
 /// Saturating arithmetic for v5TE (QADD/QSUB/QDADD/QDSUB): returns `value | saturated << 32`.
 /// It reuses the interpreter's helpers so the two paths cannot drift apart.
 unsafe extern "C" fn sat_bridge(rm: u32, rn: u32, op: u32) -> u64 {
@@ -251,10 +235,47 @@ unsafe extern "C" fn sat_bridge(rm: u32, rn: u32, op: u32) -> u64 {
 type ReadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
 type WriteFn = unsafe extern "C" fn(*mut u8, u32, u32);
 
+/// One ABI transition for a callback-only register list. Keep each Memory access
+/// separate and stop at its first fault, before committing a failed load.
+unsafe extern "C" fn list_bridge<M: Memory>(
+    state: *mut ArmState,
+    memory: *mut u8,
+    mut addr: u32,
+    mask: u32,
+    store: u32,
+) -> u32 {
+    // Do not borrow the whole state: Memory may write its raw fault slot during
+    // a callback. Only the register array is accessed through this pointer.
+    let regs = unsafe { std::ptr::addr_of_mut!((*state).r).cast::<u32>() };
+    let fault = unsafe { std::ptr::addr_of!((*state).fault) };
+    let mem = unsafe { &mut *memory.cast::<M>() };
+    let mut remaining = mask & 0xffff;
+    while remaining != 0 {
+        let index = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        let slot = unsafe { regs.add(index) };
+        if store != 0 {
+            mem.write_u32(addr, unsafe { slot.read() });
+            if unsafe { fault.read_volatile() } != 0 {
+                return addr;
+            }
+        } else {
+            let value = mem.read_u32(addr);
+            if unsafe { fault.read_volatile() } != 0 {
+                return addr;
+            }
+            unsafe { slot.write(value) };
+        }
+        addr = addr.wrapping_add(4);
+    }
+    addr
+}
+
 #[derive(Clone, Copy)]
 struct MemFuncs {
     read: [usize; 3],
     write: [usize; 3],
+    list: usize,
     /// The inlinable windows; `[0]` is the primary one, whose base is pinned in [`WINDOW`].
     windows: [Option<FastWindow>; MAX_WINDOWS],
     /// Per access size, the host register that holds window 0's limit (see [`WINDOW_LIMIT_REG`]) —
@@ -271,14 +292,14 @@ fn mem_funcs<M: Memory>(windows: [Option<FastWindow>; MAX_WINDOWS]) -> MemFuncs 
     MemFuncs {
         read: read.map(|f| f as usize),
         write: write.map(|f| f as usize),
+        list: list_bridge::<M> as *const () as usize,
         windows,
         limit_host: [None; 3],
         limit_pin: None,
     }
 }
 
-/// A link slot, shape-compatible with the x64 backend. This version emits no links, so
-/// `slots()` is always empty and the type exists only to type-check the driver.
+/// A static branch link, patched by the driver after the target body is compiled.
 pub struct LinkSlot {
     pub target: AtomicU64,
     pub stub: u64,
@@ -419,17 +440,6 @@ const SKIP_NZCV_MSR: bool = true;
 const NZCV_NOP_INSTEAD: bool = false;
 /// Pad every block's unreachable tail so the next block's entry lands on an `ALIGN_BLOCKS` boundary.
 const ALIGN_BLOCKS: u32 = 0;
-/// `subs r0, r0, #1`-shaped ALU (`dst == a`, immediate operand) is the tightest loop body there is.
-/// The generic path loads `a` into `T0` and the result into `T2` and then moves it back, so the
-/// three-instruction sequence costs two extra moves. When `dst` is one of the cached registers the
-/// whole operation fits in place: `subs w8, w8, #1`. `false` restores the generic path.
-const ALU_SELF_IMM: bool = true;
-/// `cmp rN, #imm` / `cmn rN, #imm` on a cached register. The generic path copies the register into
-/// `T0` (`mov w0, w8`) and tests that, so one instruction becomes two — and worse, the branch right
-/// behind it waits on the copy instead of on the flagged value. A64's immediate form takes the
-/// register directly and `wzr` as the destination: `cmp w8, #0`. Measured on A32's conditional
-/// execution ring, which is `cmp r0, #0; moveq; addne; subs; bne`.
-const ALU_TEST_IMM: bool = true;
 /// Register-register ALU where `dst`, `a` and `b` are all cached: the generic path moves both
 /// operands into `T0`/`T1`, computes in `T2` and moves the result back — four host instructions
 /// for `add r1, r2, r3`. A64 takes three dynamic registers in one instruction, so it becomes
@@ -441,7 +451,7 @@ const ALU_REG_REG: bool = true;
 const ALU_LATE_LOAD: bool = true;
 /// `add/sub rX, rY, #imm` with a cached destination: the generic immediate form computes into `T2`
 /// and then moves it home, so writing `Rd = home` directly saves that `mov`. See
-/// `ALU_DST_HOME_IMM`. `ALU_SELF_IMM` already covers the `dst == a` case, which is why this only
+/// `ALU_DST_HOME_IMM`. Cached sources are also read directly, which is why this only
 /// shows up for the `dst != a` shape.
 const ALU_DST_HOME_IMM: bool = true;
 /// Every inlined memory access currently *jumps over* its own callback fall-back: `cmp`/`b.ls => hit`
@@ -466,7 +476,7 @@ const MEM_SCALED_IMM12: bool = true;
 /// 4096 above 4095 are — so every inlined access used to pay `movz w16, #0x3FFC` + `cmp`. `true`
 /// hoists it into `w12` once per block and compares against the register; the ~3 words it costs
 /// live in the prologue and on the cold paths that call into Rust (which clobbers `w12`), never on
-/// the hit path. Blocks that call the shift/saturation bridges are left unpinned, because those
+/// the hit path. Register-shift blocks are conservatively left unpinned with saturation calls, which
 /// helpers are reached mid-body and would need the same restatement for no gain.
 const WINDOW_LIMIT_REG: bool = false;
 /// The registers [`WINDOW_LIMIT_REG`] may claim, one per access size.
@@ -582,21 +592,96 @@ fn msr_nzcv(ops: &mut Asm, rt: u8) {
 }
 
 fn load_const32(ops: &mut Asm, dst: u8, value: u32) {
-    let lo = value & 0xFFFF;
-    let hi = value >> 16;
-    dynasm!(ops ; .arch aarch64 ; movz W(dst), #lo);
-    if hi != 0 {
-        dynasm!(ops ; .arch aarch64 ; movk W(dst), #hi, lsl #16);
+    let parts = [value & 0xffff, value >> 16];
+    let invert =
+        parts.iter().filter(|&&p| p == 0xffff).count() > parts.iter().filter(|&&p| p == 0).count();
+    let fill = if invert { 0xffff } else { 0 };
+    if parts.iter().filter(|&&part| part != fill).count() > 1
+        && let Some(word) = enc_logical_imm(AluOp::Orr, dst, 31, value)
+    {
+        ops.push_u32(word);
+        return;
+    }
+    let first = parts.iter().position(|&p| p != fill).unwrap_or(0);
+    let shift = (first * 16) as u32;
+    let seed = parts[first] ^ fill;
+    if invert {
+        dynasm!(ops ; .arch aarch64 ; movn W(dst), #seed, lsl #shift);
+    } else {
+        dynasm!(ops ; .arch aarch64 ; movz W(dst), #seed, lsl #shift);
+    }
+    for (i, &part) in parts.iter().enumerate() {
+        if i != first && part != fill {
+            let shift = (i * 16) as u32;
+            dynasm!(ops ; .arch aarch64 ; movk W(dst), #part, lsl #shift);
+        }
     }
 }
 
 fn load_const64(ops: &mut Asm, dst: u8, value: u64) {
-    for shift in [0u32, 16, 32, 48] {
-        let part = ((value >> shift) & 0xFFFF) as u32;
-        if shift == 0 {
-            dynasm!(ops ; .arch aarch64 ; movz X(dst), #part);
-        } else if part != 0 {
+    let parts = [0, 16, 32, 48].map(|s| ((value >> s) & 0xffff) as u32);
+    let invert =
+        parts.iter().filter(|&&p| p == 0xffff).count() > parts.iter().filter(|&&p| p == 0).count();
+    let fill = if invert { 0xffff } else { 0 };
+    let first = parts.iter().position(|&p| p != fill).unwrap_or(0);
+    let shift = (first * 16) as u32;
+    let seed = parts[first] ^ fill;
+    if invert {
+        dynasm!(ops ; .arch aarch64 ; movn X(dst), #seed, lsl #shift);
+    } else {
+        dynasm!(ops ; .arch aarch64 ; movz X(dst), #seed, lsl #shift);
+    }
+    for (i, &part) in parts.iter().enumerate() {
+        if i != first && part != fill {
+            let shift = (i * 16) as u32;
             dynasm!(ops ; .arch aarch64 ; movk X(dst), #part, lsl #shift);
+        }
+    }
+}
+
+#[cfg(test)]
+mod constant_tests {
+    use super::*;
+
+    #[test]
+    fn move_wide_sequences_execute_and_zero_extend() {
+        let values = [
+            0,
+            1,
+            0xffff,
+            0x12340000,
+            0xffff1234,
+            0x1234ffff,
+            0x00100010,
+            0x00ff00ff,
+            0x33333333,
+            0xffffffff,
+            0x123400000000,
+            0xffff1234ffffffff,
+            0x123456789abcdef0,
+            u64::MAX,
+            0xffffffffffff0000,
+        ];
+        for value in values {
+            for wide in [false, true] {
+                let mut arena = CodeArena::new(0x10000);
+                let mut asm = Asm::new(arena.next_address());
+                if wide {
+                    load_const64(&mut asm, 0, value);
+                } else {
+                    // Dirty the upper half first: a W result must zero-extend.
+                    dynasm!(asm ; .arch aarch64 ; movn x0, #0);
+                    load_const32(&mut asm, 0, value as u32);
+                }
+                dynasm!(asm ; .arch aarch64 ; ret);
+                let code = asm.finalize().unwrap();
+                let entry = arena.commit(&code).unwrap();
+                let f: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry) };
+                assert_eq!(
+                    unsafe { f() },
+                    if wide { value } else { value as u32 as u64 }
+                );
+            }
         }
     }
 }
@@ -694,17 +779,15 @@ fn nz_only_flags(ops: &mut Asm, result: u8) {
     // Reads C out of the CPSR word, so the word has to be current before `ands` wrecks PSTATE.
     materialize_nzcv(ops);
     dynasm!(ops ; .arch aarch64 ; ands wzr, W(result), W(result));
+    merge_nz_flags(ops);
+}
+
+/// Merge only N/Z from PSTATE, preserving C/V, Q and all control bits.
+fn merge_nz_flags(ops: &mut Asm) {
     mrs_nzcv(ops, T16);
     let flags = if NZCV_STASH { NZCV_STASH_REG } else { CPSR };
-    dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flags), #29, #1);
-    dynasm!(ops ; .arch aarch64 ; lsl W(T17), W(T17), #29);
-    dynasm!(ops ; .arch aarch64 ; orr W(T16), W(T16), W(T17));
-    dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flags), #28, #1);
-    dynasm!(ops ; .arch aarch64 ; lsl W(T17), W(T17), #28);
-    dynasm!(ops ; .arch aarch64 ; orr W(T16), W(T16), W(T17));
-    let shift = 28u32;
-    dynasm!(ops ; .arch aarch64 ; lsr W(T16), W(T16), #shift);
-    dynasm!(ops ; .arch aarch64 ; bfi W(flags), W(T16), #28, #4);
+    dynasm!(ops ; .arch aarch64 ; lsr W(T16), W(T16), #30);
+    dynasm!(ops ; .arch aarch64 ; bfi W(flags), W(T16), #30, #2);
 }
 
 /// Sets CPSR.Q from the A64 overflow flag, which v5TE uses to report accumulated saturation.
@@ -905,13 +988,13 @@ const LAZY_NZCV: bool = false;
 ///    instruction past it for the self-loop backedge, where PSTATE already holds the loop's own
 ///    flags while `w21` is the stale copy;
 /// 2. laziness restricted to blocks nothing else clobbers PSTATE in (see
-///    [`block_clobbers_pstate`]: bounds-checked accesses, shift bridges, logical flag writes,
+///    [`block_clobbers_pstate`]: bounds checks, register-shift comparisons, logical flag writes,
 ///    `Cond`, status ops);
 /// 3. `BUDGET_DOUBLED`, because the doubling is what makes the budget charge a plain `sub` — the
 ///    exit pads sit right below the budget test and rely on it leaving PSTATE alone.
 ///
 /// The two bugs that made the first version fail, both worth keeping in the file's memory: the
-/// `ALU_SELF_IMM` fast path captured with a bare `capture_nzcv` instead of going through
+/// immediate-ALU fast path captured with a bare `capture_nzcv` instead of going through
 /// [`write_alu_flags`], so the ring this exists for kept its three instructions; and the exit pads
 /// are *shared* code emitted after the walk is over, so asking the live compile-time state there
 /// describes one pad and lies about every other one — the state has to be recorded per exit (the
@@ -1004,28 +1087,23 @@ fn logical_flags(ops: &mut Asm, result: u8, carry: Carry) {
     mrs_nzcv(ops, T16);
     // Where the old flags are read from and written to: `w21`, or the stash when it owns them.
     let flags = if NZCV_STASH { NZCV_STASH_REG } else { CPSR };
+    // Replace N/Z only: V and every control/status bit remain in their original
+    // slots. C is a separate one-bit insert, so no extract/shift/OR reconstruction.
+    dynasm!(ops ; .arch aarch64 ; lsr W(T16), W(T16), #30);
+    dynasm!(ops ; .arch aarch64 ; bfi W(flags), W(T16), #30, #2);
     match carry {
-        Carry::Keep => {
-            dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flags), #29, #1);
-            dynasm!(ops ; .arch aarch64 ; lsl W(T17), W(T17), #29);
-            dynasm!(ops ; .arch aarch64 ; orr W(T16), W(T16), W(T17));
-        }
+        Carry::Keep => {}
         Carry::Const(true) => {
-            load_const32(ops, T17, 0x20000000);
-            dynasm!(ops ; .arch aarch64 ; orr W(T16), W(T16), W(T17));
+            load_const32(ops, T17, 1);
+            dynasm!(ops ; .arch aarch64 ; bfi W(flags), W(T17), #29, #1);
         }
-        Carry::Const(false) => {}
+        Carry::Const(false) => {
+            dynasm!(ops ; .arch aarch64 ; bfi W(flags), wzr, #29, #1);
+        }
         Carry::Reg(r) => {
-            dynasm!(ops ; .arch aarch64 ; lsl W(T17), W(r), #29);
-            dynasm!(ops ; .arch aarch64 ; orr W(T16), W(T16), W(T17));
+            dynasm!(ops ; .arch aarch64 ; bfi W(flags), W(r), #29, #1);
         }
     }
-    dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flags), #28, #1);
-    dynasm!(ops ; .arch aarch64 ; lsl W(T17), W(T17), #28);
-    dynasm!(ops ; .arch aarch64 ; orr W(T16), W(T16), W(T17));
-    let shift = 28u32;
-    dynasm!(ops ; .arch aarch64 ; lsr W(T16), W(T16), #shift);
-    dynasm!(ops ; .arch aarch64 ; bfi W(flags), W(T16), #28, #4);
 }
 
 /// Loads `value` into `out`, applying an immediate shift in place.
@@ -1035,7 +1113,7 @@ fn emit_value(ops: &mut Asm, out: u8, value: Value) {
         Value::Imm(value) | Value::ImmC { value, .. } => load_const32(ops, out, value),
         Value::Shifted { reg, shift, by } => {
             if let Shifter::Reg(rs) = by {
-                emit_shift_bridge(ops, out, None, reg, rs, shift);
+                emit_register_shift(ops, out, None, reg, rs, shift);
                 return;
             }
             let Shifter::Imm(amount) = by else {
@@ -1043,7 +1121,7 @@ fn emit_value(ops: &mut Asm, out: u8, value: Value) {
             };
             // RRX reads C out of the *word*, not out of PSTATE, so a lazy setter's flag has to have
             // landed here — this is one of the read points the laziness audit means.
-            if matches!(shift, ShiftType::Rrx) || (matches!(shift, ShiftType::Ror) && amount == 0) {
+            if matches!(shift, ShiftType::Rrx) {
                 materialize_nzcv(ops);
             }
             ld_reg(ops, out, reg);
@@ -1057,31 +1135,24 @@ fn emit_value(ops: &mut Asm, out: u8, value: Value) {
                     }
                 }
                 ShiftType::Lsr => {
-                    if amount == 0 || amount >= 32 {
+                    if amount >= 32 {
                         dynasm!(ops ; .arch aarch64 ; mov W(out), wzr);
-                    } else {
+                    } else if amount != 0 {
                         dynasm!(ops ; .arch aarch64 ; lsr W(out), W(out), #amt);
                     }
                 }
                 ShiftType::Asr => {
                     if amount >= 32 {
                         dynasm!(ops ; .arch aarch64 ; asr W(out), W(out), #31);
-                    } else if amount == 0 {
-                        dynasm!(ops ; .arch aarch64 ; asr W(out), W(out), #31);
-                    } else {
+                    } else if amount != 0 {
                         dynasm!(ops ; .arch aarch64 ; asr W(out), W(out), #amt);
                     }
                 }
                 ShiftType::Ror => {
-                    if amount >= 32 {
-                        // ROR by 32 leaves the value untouched.
-                    } else if amount == 0 {
-                        // ROR #0 is RRX: result = C << 31 | value >> 1.
-                        dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flag_reg()), #29, #1);
-                        dynasm!(ops ; .arch aarch64 ; lsl W(T17), W(T17), #31);
-                        dynasm!(ops ; .arch aarch64 ; lsr W(out), W(out), #1);
-                        dynasm!(ops ; .arch aarch64 ; orr W(out), W(out), W(T17));
-                    } else {
+                    // Encoded ROR #0 is decoded to Rrx; raw IR rotation counts
+                    // use modulo 32, including zero and amounts above 32.
+                    let amt = amt & 31;
+                    if amt != 0 {
                         dynasm!(ops ; .arch aarch64 ; ror W(out), W(out), #amt);
                     }
                 }
@@ -1102,25 +1173,31 @@ fn shift_carry(ops: &mut Asm, src: u8, shift: ShiftType, amount: u8) {
     if matches!(shift, ShiftType::Rrx) || amount == 0 {
         materialize_nzcv(ops);
     }
+    if amount == 0 && !matches!(shift, ShiftType::Rrx) {
+        dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flag_reg()), #29, #1);
+        return;
+    }
     match shift {
         ShiftType::Lsl => {
             if amount == 0 {
                 dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flag_reg()), #29, #1);
-            } else if amount >= 32 {
+            } else if amount > 32 {
+                load_const32(ops, T17, 0);
+            } else if amount == 32 {
                 dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #0, #1);
             } else {
                 let amt = 32 - u32::from(amount);
-                dynasm!(ops ; .arch aarch64 ; lsr W(T17), W(src), #amt);
-                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(T17), #0, #1);
+                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #amt, #1);
             }
         }
         ShiftType::Lsr => {
-            if amount == 0 || amount >= 32 {
+            if amount > 32 {
+                load_const32(ops, T17, 0);
+            } else if amount == 32 {
                 dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #31, #1);
             } else {
                 let amt = u32::from(amount) - 1;
-                dynasm!(ops ; .arch aarch64 ; lsr W(T17), W(src), #amt);
-                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(T17), #0, #1);
+                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #amt, #1);
             }
         }
         ShiftType::Asr => {
@@ -1128,18 +1205,12 @@ fn shift_carry(ops: &mut Asm, src: u8, shift: ShiftType, amount: u8) {
                 dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #31, #1);
             } else {
                 let amt = u32::from(amount) - 1;
-                dynasm!(ops ; .arch aarch64 ; asr W(T17), W(src), #amt);
-                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(T17), #0, #1);
+                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #amt, #1);
             }
         }
         ShiftType::Ror => {
-            if amount >= 32 {
-                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #31, #1);
-            } else {
-                // ROR n moves bit n-1 into the top, so that bit is the one that lands in C.
-                let index = u32::from(amount).saturating_sub(1);
-                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #index, #1);
-            }
+            let index = (u32::from(amount) - 1) & 31;
+            dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #index, #1);
         }
         ShiftType::Rrx => {
             dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(src), #0, #1);
@@ -1147,9 +1218,9 @@ fn shift_carry(ops: &mut Asm, src: u8, shift: ShiftType, amount: u8) {
     }
 }
 
-/// Materialises a register-controlled shift: `out` gets the shifted value and, when requested,
-/// `carry_out` gets 0/1. Both come from the interpreter's own `shift_c` through a callback.
-fn emit_shift_bridge(
+/// Register shifts use eight count bits; A64 variable shifts use five. T2,
+/// T16 and T17 are scratch. Keep the other operand intact for shifted addresses.
+fn emit_register_shift(
     ops: &mut Asm,
     out: u8,
     carry_out: Option<u8>,
@@ -1157,34 +1228,68 @@ fn emit_shift_bridge(
     rs_guest: u8,
     shift: ShiftType,
 ) {
-    // The carry `w3` below comes out of the *word*, so a lazy setter has to have landed first —
-    // before `T16` is loaded with the bridge address further down.
+    debug_assert!(out == T0 || out == T1);
+    debug_assert!(carry_out.is_none() || carry_out == Some(T17));
     materialize_nzcv(ops);
-    ld_reg(ops, T0, src_guest);
+    ld_reg(ops, T16, src_guest);
     ld_reg(ops, T2, rs_guest);
-    dynasm!(ops ; .arch aarch64 ; ubfx W(3), W(flag_reg()), #29, #1);
-    let code = match shift {
-        ShiftType::Lsl => 0u32,
-        ShiftType::Lsr => 1,
-        ShiftType::Asr => 2,
-        ShiftType::Ror => 3,
-        ShiftType::Rrx => 4,
-    };
-    load_const32(ops, T1, code);
-    // Rust code owns PSTATE while it runs, so the guest flags have to be in `w21` before the call
-    // — and materialize_nzcv clobbers T16, so it runs before the bridge address is loaded.
-    materialize_nzcv(ops);
-    load_const64(ops, T16, shift_bridge as usize as u64);
-    spill_cache(ops);
-    dynasm!(ops ; .arch aarch64 ; blr x16);
-    reload_cache(ops);
-    if out != 0 {
-        dynasm!(ops ; .arch aarch64 ; mov W(out), W(0));
+    dynasm!(ops ; .arch aarch64 ; ubfx W(T2), W(T2), #0, #8);
+    let zero = ops.new_dynamic_label();
+    let done = ops.new_dynamic_label();
+    dynasm!(ops ; .arch aarch64 ; cbz W(T2), => zero);
+    let carry = carry_out.is_some();
+    match shift {
+        ShiftType::Lsl | ShiftType::Lsr => {
+            if carry {
+                if matches!(shift, ShiftType::Lsl) {
+                    load_const32(ops, T17, 32);
+                    dynasm!(ops ; .arch aarch64 ; sub W(T17), W(T17), W(T2));
+                } else {
+                    add_sub_imm(ops, T17, T2, 1, true);
+                }
+                dynasm!(ops ; .arch aarch64 ; lsr W(T17), W(T16), W(T17) ; ubfx W(T17), W(T17), #0, #1);
+            }
+            ops.push_u32(enc_add_sub_imm(false, true, true, 31, T2, 32).unwrap());
+            if matches!(shift, ShiftType::Lsl) {
+                dynasm!(ops ; .arch aarch64 ; lsl W(out), W(T16), W(T2));
+            } else {
+                dynasm!(ops ; .arch aarch64 ; lsr W(out), W(T16), W(T2));
+            }
+            dynasm!(ops ; .arch aarch64 ; csel W(out), W(out), wzr, lo);
+            if carry {
+                dynasm!(ops ; .arch aarch64 ; csel W(T17), W(T17), wzr, ls);
+            }
+        }
+        ShiftType::Asr => {
+            if carry {
+                add_sub_imm(ops, T17, T2, 1, true);
+                dynasm!(ops ; .arch aarch64 ; lsr W(T17), W(T16), W(T17) ; ubfx W(T17), W(T17), #0, #1);
+            }
+            ops.push_u32(enc_add_sub_imm(false, true, true, 31, T2, 32).unwrap());
+            if carry {
+                dynasm!(ops ; .arch aarch64 ; lsr W(out), W(T16), #31 ; csel W(T17), W(T17), W(out), lo);
+            }
+            load_const32(ops, out, 31);
+            dynasm!(ops ; .arch aarch64 ; csel W(T2), W(T2), W(out), lo ; asr W(out), W(T16), W(T2));
+        }
+        ShiftType::Ror => {
+            dynasm!(ops ; .arch aarch64 ; ror W(out), W(T16), W(T2));
+            if carry {
+                dynasm!(ops ; .arch aarch64 ; lsr W(T17), W(out), #31);
+            }
+        }
+        ShiftType::Rrx => {
+            dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flag_reg()), #29, #1 ; lsl W(out), W(T17), #31 ; orr W(out), W(out), W(T16), lsr #1);
+            if carry {
+                dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(T16), #0, #1);
+            }
+        }
     }
-    if let Some(carry) = carry_out {
-        let bit = 32u32;
-        dynasm!(ops ; .arch aarch64 ; lsr X(carry), X(0), #bit);
+    dynasm!(ops ; .arch aarch64 ; b => done ; => zero ; mov W(out), W(T16));
+    if carry {
+        dynasm!(ops ; .arch aarch64 ; ubfx W(T17), W(flag_reg()), #29, #1);
     }
+    dynasm!(ops ; .arch aarch64 ; => done);
 }
 
 fn add_const(ops: &mut Asm, dst: u8, src: u8, value: u32, subtract: bool) {
@@ -1194,8 +1299,8 @@ fn add_const(ops: &mut Asm, dst: u8, src: u8, value: u32, subtract: bool) {
         }
         return;
     }
-    // One instruction when the constant is an add/subtract immediate; the `movz`+register form is    // only for constants the 12-bit field cannot hold. (dynasm rejects `add Wn, Wm, #imm` outright    // whenever either side is a dynamic register, hence the hand-assembled word.)
-    if add_sub_imm(ops, dst, src, value, subtract) {
+    if let Some(word) = enc_add_sub_imm(false, subtract, false, dst, src, value) {
+        ops.push_u32(word);
         return;
     }
     let holder = if dst != T16 && src != T16 { T16 } else { T17 };
@@ -1206,68 +1311,193 @@ fn add_const(ops: &mut Asm, dst: u8, src: u8, value: u32, subtract: bool) {
         dynasm!(ops ; .arch aarch64 ; add W(dst), W(src), W(holder));
     }
 }
-/// Decodes the A64 "bitmask immediate" fields into the 32-bit mask they denote (`None` for the/// architecturally undefined combinations).
-fn decode_bitmask_imm32(n: u32, immr: u32, imms: u32) -> Option<u32> {
-    let combined = (n << 6) | ((!imms) & 0x3f);
-    if combined == 0 {
-        return None;
-    }
-    let len = 31 - combined.leading_zeros();
-    if len > 5 {
-        return None;
-    }
-    let esize = 1u32 << len;
-    let levels = esize - 1;
-    let s = imms & levels;
-    let r = immr & levels;
-    if s == levels {
-        return None;
-    }
-    let ones = if s + 1 == 32 {
-        u32::MAX
-    } else {
-        (1u32 << (s + 1)) - 1
-    };
-    let elem = if r == 0 || esize == 32 {
-        ones.rotate_right(r)
-    } else {
-        ((ones >> r) | (ones << (esize - r))) & levels
-    };
-    if esize == 32 {
-        return Some(elem);
-    }
-    let mut mask = 0u32;
-    let mut shift = 0;
-    while shift < 32 {
-        mask |= elem << shift;
-        shift += esize;
-    }
-    Some(mask)
-}
-/// Encodes `and Wd, Wn, #mask` when `mask` is an A64 bitmask immediate. Found by searching the/// `N`/`immr`/`imms` space (2×64×64) instead of inverting the encoding by hand; the search runs at/// compile time and the answer is a single instruction, against the `lsr`+`lsl` pair it replaces.
-fn enc_and_imm(dst: u8, src: u8, mask: u32) -> Option<u32> {
-    for n in 0..2u32 {
-        for immr in 0..64u32 {
-            for imms in 0..64u32 {
-                if decode_bitmask_imm32(n, immr, imms) != Some(mask) {
-                    continue;
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn masks() -> BTreeMap<u32, (u32, u32)> {
+        let mut result = BTreeMap::new();
+        for size in [2u32, 4, 8, 16, 32] {
+            let width_mask = (u32::MAX >> (32 - size)) as u64;
+            for ones in 1..size {
+                for rotation in 0..size {
+                    let run = (1u64 << ones) - 1;
+                    let element = ((run >> rotation) | (run << (size - rotation))) & width_mask;
+                    let mut mask = 0;
+                    for offset in (0..32).step_by(size as usize) {
+                        mask |= (element as u32) << offset;
+                    }
+                    result.insert(mask, (rotation, ((!((size << 1) - 1)) & 63) | (ones - 1)));
                 }
-                let mut word = 0x1200_0000u32;
-                // sf=0, opc=00 (AND), 100100
-                word |= n << 22;
-                word |= immr << 16;
-                word |= imms << 10;
-                word |= u32::from(src) << 5;
-                word |= u32::from(dst);
-                return Some(word);
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn every_logical_immediate_executes_the_expected_mask() {
+        let masks = masks();
+        assert_eq!(masks.len(), 1302);
+        let mut arena = CodeArena::new(1 << 20);
+        for (&mask, &(immr, imms)) in &masks {
+            assert_eq!(logical_immediate_fields(mask), Some((immr, imms)));
+            for op in [AluOp::And, AluOp::Orr, AluOp::Eor, AluOp::Bic] {
+                let word =
+                    enc_logical_imm(op, 0, 0, mask).unwrap_or_else(|| panic!("mask={mask:#x}"));
+                let mut asm = Asm::new(arena.next_address());
+                asm.push_u32(word);
+                dynasm!(asm ; .arch aarch64 ; ret);
+                let addr = arena.commit(&asm.finalize().unwrap()).unwrap();
+                let f: unsafe extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(addr) };
+                for input in [0, u64::MAX, 0xdeadbeef12345678, 0x80000001] {
+                    let x = input as u32;
+                    let expected = match op {
+                        AluOp::And => x & mask,
+                        AluOp::Orr => x | mask,
+                        AluOp::Eor => x ^ mask,
+                        _ => x & !mask,
+                    };
+                    assert_eq!(
+                        unsafe { f(input) },
+                        expected as u64,
+                        "mask={mask:#x} op={op:?}"
+                    );
+                }
+                let mut asm = Asm::new(arena.next_address());
+                asm.push_u32(0xD51B_4201); // MSR NZCV, X1
+                asm.push_u32(word);
+                asm.push_u32(0xD53B_4200); // MRS X0, NZCV
+                dynasm!(asm ; .arch aarch64 ; ret);
+                let addr = arena.commit(&asm.finalize().unwrap()).unwrap();
+                let f: unsafe extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
+                for flags in [0, 0xf0000000, 0x30000000] {
+                    assert_eq!(unsafe { f(u64::MAX, flags) }, flags);
+                }
+            }
+        }
+        for mask in [0, u32::MAX] {
+            assert_eq!(logical_immediate_fields(mask), None);
+        }
+        let mut random = 0x76543210u32;
+        for _ in 0..65536 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            assert_eq!(
+                logical_immediate_fields(random).is_some(),
+                masks.contains_key(&random),
+                "mask={random:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_low_handles_zero_word_width_and_larger_counts() {
+        let mut arena = CodeArena::new(1 << 16);
+        for bits in [0, 1, 2, 16, 31, 32, 33, 255] {
+            let mut asm = Asm::new(arena.next_address());
+            clear_low(&mut asm, 0, bits);
+            dynasm!(asm ; .arch aarch64 ; ret);
+            let addr = arena.commit(&asm.finalize().unwrap()).unwrap();
+            let f: unsafe extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(addr) };
+            for value in [0u32, 0x80001234, u32::MAX] {
+                assert_eq!(
+                    unsafe { f(value) },
+                    if bits >= 32 {
+                        0
+                    } else {
+                        value & (u32::MAX << bits)
+                    }
+                );
             }
         }
     }
-    None
+
+    #[test]
+    fn add_const_large_immediates_and_scratch_aliases_execute_once() {
+        let mut arena = CodeArena::new(1 << 20);
+        for value in [0, 1, 4095, 4096, 4097, 0x12345, u32::MAX] {
+            for sub in [false, true] {
+                for (dst, src) in [(T0, T0), (T1, T0), (T16, T0), (T0, T16), (T16, T16)] {
+                    let mut asm = Asm::new(arena.next_address());
+                    if src != T0 {
+                        dynasm!(asm ; .arch aarch64 ; mov W(src), w0);
+                    }
+                    add_const(&mut asm, dst, src, value, sub);
+                    if dst != T0 {
+                        dynasm!(asm ; .arch aarch64 ; mov w0, W(dst));
+                    }
+                    dynasm!(asm ; .arch aarch64 ; ret);
+                    let addr = arena.commit(&asm.finalize().unwrap()).unwrap();
+                    let f: unsafe extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(addr) };
+                    for input in [0u32, 1, 0x80000000, u32::MAX] {
+                        assert_eq!(
+                            unsafe { f(input) },
+                            if sub {
+                                input.wrapping_sub(value)
+                            } else {
+                                input.wrapping_add(value)
+                            },
+                            "value={value:#x} dst={dst} src={src} sub={sub}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Invert the W-form logical-immediate encoding. A representable mask is a
+/// repeated power-of-two element containing one circular run of ones. N is zero
+/// for the 32-bit form; zero and all-ones have no logical-immediate encoding.
+fn logical_immediate_fields(mask: u32) -> Option<(u32, u32)> {
+    if mask == 0 || mask == u32::MAX {
+        return None;
+    }
+    let size = [2u32, 4, 8, 16]
+        .into_iter()
+        .find(|&size| mask.rotate_right(size) == mask)
+        .unwrap_or(32);
+    let element_mask = u32::MAX >> (32 - size);
+    let starts = (mask & !mask.rotate_left(1)) & element_mask;
+    if !starts.is_power_of_two() {
+        return None;
+    }
+    let ones = (mask & element_mask).count_ones();
+    let immr = (size - starts.trailing_zeros()) & (size - 1);
+    let imms = ((!((size << 1) - 1)) & 63) | (ones - 1);
+    Some((immr, imms))
+}
+
+/// Logical immediates deliberately do not set host flags: ARM logical S forms
+/// preserve V and use the decoded shifter carry, merged by logical_flags.
+fn enc_logical_imm(op: AluOp, dst: u8, src: u8, mask: u32) -> Option<u32> {
+    let (base, mask) = match op {
+        AluOp::And | AluOp::Tst => (0x1200_0000, mask),
+        AluOp::Bic => (0x1200_0000, !mask),
+        AluOp::Orr => (0x3200_0000, mask),
+        AluOp::Eor | AluOp::Teq => (0x5200_0000, mask),
+        _ => return None,
+    };
+    let (immr, imms) = logical_immediate_fields(mask)?;
+    Some(base | (immr << 16) | (imms << 10) | (u32::from(src) << 5) | u32::from(dst))
+}
+
+fn enc_and_imm(dst: u8, src: u8, mask: u32) -> Option<u32> {
+    enc_logical_imm(AluOp::And, dst, src, mask)
 }
 /// Clears the low `bits` bits of `reg` in one `and` when the mask is an encodable immediate, and with
 /// the `lsr`+`lsl` pair otherwise.
 fn clear_low(ops: &mut Asm, reg: u8, bits: u32) {
+    if bits == 0 {
+        return;
+    }
+    if bits >= 32 {
+        dynasm!(ops ; .arch aarch64 ; mov W(reg), wzr);
+        return;
+    }
     let mask = if bits >= 32 { 0 } else { !((1u32 << bits) - 1) };
     if let Some(word) = enc_and_imm(reg, reg, mask) {
         dynasm!(ops ;
@@ -1277,29 +1507,6 @@ fn clear_low(ops: &mut Asm, reg: u8, bits: u32) {
     }
     dynasm!(ops ; .arch aarch64 ; lsr W(reg), W(reg), #bits);
     dynasm!(ops ; .arch aarch64 ; lsl W(reg), W(reg), #bits);
-}
-
-fn flush_icache(start: *mut u8, len: usize) {
-    unsafe {
-        let ctr: u64;
-        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
-        let dline = 4usize << (ctr & 0xf) as usize;
-        let iline = 4usize << ((ctr >> 16) & 0xf) as usize;
-        let begin = start as usize;
-        let end = begin + len;
-        let mut p = begin & !(dline - 1);
-        while p < end {
-            core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack));
-            p += dline;
-        }
-        core::arch::asm!("dsb ish", options(nomem, nostack));
-        let mut p = begin & !(iline - 1);
-        while p < end {
-            core::arch::asm!("ic ivau, {}", in(reg) p, options(nostack));
-            p += iline;
-        }
-        core::arch::asm!("dsb ish", "isb", options(nomem, nostack));
-    }
 }
 
 // ---- Support gate ----
@@ -1378,8 +1585,12 @@ fn is_supported(op: &IrOp) -> bool {
             matches!(target, Value::Reg(15)) || value_supported(target)
         }
         IrOp::ReadStatus { dst, .. } => dst != 15,
-        // MSR merges into CPSR (held in `w21`, so the write is local) or into `ArmState::spsr`.
-        IrOp::WriteStatus { src, .. } => value_supported(src),
+        // A CPSR control write can switch ISA. Static link slots are keyed with
+        // the ISA used to compile this block, so they cannot select a successor
+        // after a dynamic T-bit change. Interpret this rare block and let the
+        // driver look up the successor using the updated CPSR. Flag-only MSR
+        // and SPSR writes remain native.
+        IrOp::WriteStatus { src, mask, spsr } => value_supported(src) && (spsr || mask & 0x20 == 0),
         // SVC/BKPT raise a marker in the state and leave with this instruction's address, which is
         // the same contract the x64 backend uses.
         IrOp::Swi { .. } | IrOp::Breakpoint { .. } => true,
@@ -1446,7 +1657,7 @@ fn native_div_call(
 /// pad's capture is only right if PSTATE is the *guest's* when the pad runs. That is guaranteed
 /// here by (a) the `msr` at the body entry — the prologue's budget clamp is a host `cmp`, and a
 /// linked arrival comes from another compile — and (b) refusing laziness for blocks that clobber
-/// PSTATE in the body: the bounds `cmp` of a checked access, the shift bridge's `blr`, the
+/// PSTATE in the body: the bounds `cmp` of a checked access, register-shift count comparisons, the
 /// `ands`/`mrs` of a logical flag write, and the ops that own the word outright (`Cond`, status
 /// reads/writes). A block that passes this is one where `adds`/`subs` are the only flag writers,
 /// which is exactly the shape the deferral is for.
@@ -1468,7 +1679,7 @@ fn block_clobbers_pstate(
             // The guarded region runs on one side of a host branch only, but it is allowed to stay
             // inside a lazy block exactly when it cannot write PSTATE: then both sides leave the
             // guest flags where the setter before the guard put them, and the join is honest. Ops
-            // that bound-check, bridge a shift through `blr`, or write the word with `ands` are the
+            // that bound-check, compare register-shift counts, or write the word with `ands` are the
             // ones that make the two sides disagree, and they are rejected here.
             let end = (index + 1 + usize::from(skip)).min(flat.len());
             if let Some(bad) = flat[index + 1..end]
@@ -1500,6 +1711,20 @@ fn block_clobbers_pstate(
 fn op_clobbers_pstate(op: &IrOp, absolute: &dyn Fn(Address, MemSize) -> bool) -> bool {
     match op {
         IrOp::Cond { .. } | IrOp::ReadStatus { .. } | IrOp::WriteStatus { .. } => true,
+        // MUL(S)/MULL(S) merge N/Z into the CPSR word while preserving C/V.
+        // Their host TST does not preserve those bits in PSTATE. DSP accumulates
+        // similarly use ADDS only to compute Q, leaving NZCV in the word. In
+        // either case a lazy self-loop/exit capture would overwrite guest flags.
+        IrOp::Mul { set_flags, .. } | IrOp::MulLong { set_flags, .. } => *set_flags,
+        IrOp::MulHalf {
+            addend,
+            long,
+            set_flags,
+            ..
+        } => *set_flags || (!*long && addend.is_some()),
+        IrOp::MulWordHalf {
+            addend, set_flags, ..
+        } => *set_flags || addend.is_some(),
         // A logical ALU's flag write ends with `ands wzr` + `bfi` into the word: the word comes out
         // right but PSTATE holds the `ands`, and the setters after it would inherit that.
         IrOp::Alu {
@@ -1622,7 +1847,7 @@ fn compile_body<M: Memory>(
         let mut funcs = mem_funcs::<M>(windows);
         // Pin window 0's limit once per block where the bare `cmp #imm` cannot encode it (see
         // `WINDOW_LIMIT_REG`), for the access sizes this block actually uses. Blocks that call the
-        // shift/saturation bridges are skipped: those helpers run mid-body and clobber the register.
+        // saturation calls are skipped; register shifts are conservatively excluded as well.
         let bridge = parts.iter().any(|part| {
             part.ops.iter().any(|op| match op {
                 IrOp::Saturating { .. } => true,
@@ -1937,6 +2162,16 @@ fn compile_body<M: Memory>(
             };
             conds.clear();
             for (i, op) in block.ops.iter().enumerate().take(take) {
+                // Normal translated blocks retain the instruction address for each
+                // IR operation. Report that address on a data fault; a trace head
+                // or block start can be an unrelated BX and mislead diagnostics.
+                let fault = if uses_memory(op) {
+                    let label = ops.new_dynamic_label();
+                    faults.push((label, block.op_pc.get(i).copied().unwrap_or(block.start_pc)));
+                    label
+                } else {
+                    fault
+                };
                 // Define condition labels that land on this operation.
                 for (target, label) in &conds {
                     if *target == i {
@@ -1959,23 +2194,43 @@ fn compile_body<M: Memory>(
                         accumulate,
                         set_flags,
                     } => {
-                        ld_reg(&mut ops, T0, a);
-                        ld_reg(&mut ops, T1, b);
-                        if let Some(acc) = accumulate {
-                            ld_reg(&mut ops, T2, acc);
-                            dynasm!(ops ; .arch aarch64 ; madd W(T0), W(T0), W(T1), W(T2));
-                        } else {
-                            dynasm!(ops ; .arch aarch64 ; mul W(T0), W(T0), W(T1));
+                        let ra = cached_host(a).unwrap_or(T0);
+                        let rb = cached_host(b).unwrap_or(T1);
+                        let home = cached_host(dst);
+                        let rd = home.unwrap_or(T0);
+                        if ra == T0 {
+                            ld_reg(&mut ops, T0, a);
                         }
-                        st_reg(&mut ops, dst, T0);
+                        if rb == T1 {
+                            ld_reg(&mut ops, T1, b);
+                        }
+                        if let Some(acc) = accumulate {
+                            let rc = cached_host(acc).unwrap_or(T2);
+                            if rc == T2 {
+                                ld_reg(&mut ops, T2, acc);
+                            }
+                            dynasm!(ops ; .arch aarch64 ; madd W(rd), W(ra), W(rb), W(rc));
+                        } else {
+                            dynasm!(ops ; .arch aarch64 ; mul W(rd), W(ra), W(rb));
+                        }
+                        if home.is_none() {
+                            st_reg(&mut ops, dst, rd);
+                        }
                         if set_flags {
-                            nz_only_flags(&mut ops, T0);
+                            nz_only_flags(&mut ops, rd);
                         }
                     }
                     IrOp::Clz { dst, src } => {
-                        ld_reg(&mut ops, T0, src);
-                        dynasm!(ops ; .arch aarch64 ; clz W(T2), W(T0));
-                        st_reg(&mut ops, dst, T2);
+                        let rn = cached_host(src).unwrap_or(T0);
+                        let home = cached_host(dst);
+                        let rd = home.unwrap_or(T2);
+                        if rn == T0 {
+                            ld_reg(&mut ops, T0, src);
+                        }
+                        dynasm!(ops ; .arch aarch64 ; clz W(rd), W(rn));
+                        if home.is_none() {
+                            st_reg(&mut ops, dst, rd);
+                        }
                     }
                     IrOp::Saturating { op, dst, a, b } => {
                         // In the encoding Rn is bits 19:16 and Rm bits 3:0, and the result is Rm ± Rn.
@@ -2010,6 +2265,10 @@ fn compile_body<M: Memory>(
                         address,
                         byte,
                     } => {
+                        // Keep the original source when SWP exchanges a register in place.
+                        // Both staging slots survive callbacks; SLOT2 is not a limit pin
+                        // in blocks containing SWP. Commit Rd only after a successful store.
+                        ld_reg(&mut ops, SLOT0, src);
                         emit_address(&mut ops, address, true, false, None);
                         dynasm!(ops ; .arch aarch64 ; mov W(CURSOR), W(T0));
                         emit_read_value(
@@ -2022,8 +2281,7 @@ fn compile_body<M: Memory>(
                             T0,
                             &mut cold_mem,
                         );
-                        st_reg(&mut ops, dst, T0);
-                        ld_reg(&mut ops, T2, src);
+                        dynasm!(ops ; .arch aarch64 ; mov W(SLOT2), W(T0));
                         dynasm!(ops ; .arch aarch64 ; mov W(T0), W(CURSOR));
                         emit_write(
                             &mut ops,
@@ -2031,9 +2289,10 @@ fn compile_body<M: Memory>(
                             fault,
                             if byte { MemSize::U8 } else { MemSize::U32 },
                             T0,
-                            T2,
+                            SLOT0,
                             &mut cold_mem,
                         );
+                        st_reg(&mut ops, dst, SLOT2);
                     }
                     IrOp::LoadDouble {
                         rt,
@@ -2196,12 +2455,18 @@ fn compile_body<M: Memory>(
                         accumulate,
                         set_flags,
                     } => {
-                        ld_reg(&mut ops, T0, a);
-                        ld_reg(&mut ops, T1, b);
+                        let ra = cached_host(a).unwrap_or(T0);
+                        let rb = cached_host(b).unwrap_or(T1);
+                        if ra == T0 {
+                            ld_reg(&mut ops, T0, a);
+                        }
+                        if rb == T1 {
+                            ld_reg(&mut ops, T1, b);
+                        }
                         if signed {
-                            dynasm!(ops ; .arch aarch64 ; smull X(T0), W(T0), W(T1));
+                            dynasm!(ops ; .arch aarch64 ; smull X(T0), W(ra), W(rb));
                         } else {
-                            dynasm!(ops ; .arch aarch64 ; umull X(T0), W(T0), W(T1));
+                            dynasm!(ops ; .arch aarch64 ; umull X(T0), W(ra), W(rb));
                         }
                         if accumulate {
                             ld_reg(&mut ops, T1, lo);
@@ -2214,17 +2479,9 @@ fn compile_body<M: Memory>(
                         st_reg(&mut ops, hi, T1);
                         if set_flags {
                             // The interpreter takes N and Z from the whole 64-bit product; C and V survive.
-                            // That means both flags that survive have to be current in `w21`, and the
-                            // merged result has to go back into the stash.
-                            flush_nzcv(&mut ops);
                             materialize_nzcv(&mut ops);
                             dynasm!(ops ; .arch aarch64 ; tst X(T0), X(T0));
-                            mrs_nzcv(&mut ops, T1);
-                            dynasm!(ops ; .arch aarch64 ; ubfx W(T1), W(T1), #30, #2);
-                            dynasm!(ops ; .arch aarch64 ; lsl W(T1), W(T1), #30);
-                            dynasm!(ops ; .arch aarch64 ; ubfx W(T2), W(CPSR), #0, #30);
-                            dynasm!(ops ; .arch aarch64 ; orr W(CPSR), W(T2), W(T1));
-                            seed_nzcv(&mut ops);
+                            merge_nz_flags(&mut ops);
                         }
                     }
                     IrOp::Load {
@@ -2343,11 +2600,21 @@ fn compile_body<M: Memory>(
                             };
                             emit_write(&mut ops, &funcs, fault, size, addr, value, &mut cold_mem);
                         } else {
+                            // STR reads its source before updating the address base. When
+                            // they alias, emit_address would otherwise replace the value we
+                            // are about to store. SLOT0 also survives any address callback.
+                            let source_aliases_writeback = writeback
+                                && matches!(address, Address::Register { base, .. } if base == src);
+                            if source_aliases_writeback {
+                                ld_reg(&mut ops, SLOT0, src);
+                            }
                             emit_address(&mut ops, address, pre_index, writeback, None);
                             // The *value* end needs no `T2` staging even when the base is not
                             // cached: `str rt,[rn]` reads `rt` straight off its home. Only a
                             // writeback base can change `src` under us, so it keeps the copy.
-                            let value = if MEM_HOME && !writeback {
+                            let value = if source_aliases_writeback {
+                                SLOT0
+                            } else if MEM_HOME && !writeback {
                                 cached_host(src).unwrap_or_else(|| {
                                     ld_reg(&mut ops, T2, src);
                                     T2
@@ -2521,7 +2788,10 @@ fn compile_body<M: Memory>(
                         }
                         _ => {
                             emit_value(&mut ops, T0, target);
-                            clear_low(&mut ops, T0, 2);
+                            // ALU writes to PC preserve the current ISA. Thumb
+                            // targets may have bit 1 set (e.g. halfword switch
+                            // tables); ARM targets require word alignment.
+                            clear_low(&mut ops, T0, if thumb { 1 } else { 2 });
                             // [`EXIT_LAZY`]: the word leaves the block through `ArmState`, and the
                             // guest's flags are still in PSTATE here, so the capture is exactly this.
                             materialize_nzcv(&mut ops);
@@ -2617,7 +2887,10 @@ fn compile_body<M: Memory>(
                             } else {
                                 dynasm!(ops ; .arch aarch64 ; cmp w22, w27 ; b.le => miss);
                             }
-                            dynasm!(ops ; .arch aarch64 ; ldr x17, [x16, #target_off] ; br x17);
+                            // An empty slot has a zero tag, which is also the valid key
+                            // for ARM guest address zero. A tag match alone must never
+                            // branch through its still-null native body pointer.
+                            dynasm!(ops ; .arch aarch64 ; ldr x17, [x16, #target_off] ; cbz x17, => miss ; br x17);
                             dynasm!(ops ; .arch aarch64 ; => miss);
                             if EXCHANGE_PACK {
                                 // Only the miss path hands the pc to the driver, so the masking that used
@@ -2945,7 +3218,6 @@ fn compile_body<M: Memory>(
     let len = code.len();
     let commit = arena.commit(&code)?;
     debug_assert_eq!(commit, base);
-    flush_icache(base as *mut u8, len);
     // The code page's base is only known now: every slot starts out as "unlinked", i.e. pointing at
     // this block's own epilogue, so an unpatched site returns to the driver exactly like a plain exit.
     let epilogue_addr = base as u64 + epilogue_off as u64;
@@ -3906,7 +4178,12 @@ fn emit_lists_window(
             load_const32(ops, T16, tail);
             dynasm!(ops ; .arch aarch64 ; cmp W(T17), W(T16));
         }
-        dynasm!(ops ; .arch aarch64 ; b.hi => miss);
+        let next_window = if position == last {
+            miss
+        } else {
+            ops.new_dynamic_label()
+        };
+        dynasm!(ops ; .arch aarch64 ; b.hi => next_window);
         let base = window_base(ops, index, window.ptr);
         // The window pointer plus the offset is the first element's host address; every other
         // element is a fixed immediate away (16 elements × 4 bytes fits `ldr/str`'s scaled imm12).
@@ -4011,6 +4288,7 @@ fn emit_lists_window(
         // The last hit path falls through into `done`; earlier ones jump over their own successors.
         if position != last {
             dynasm!(ops ; .arch aarch64 ; b => done);
+            dynasm!(ops ; .arch aarch64 ; => next_window);
         }
     }
     dynasm!(ops ; .arch aarch64 ; => done);
@@ -4027,6 +4305,21 @@ fn emit_lists_generic(
     store: bool,
     cold: &mut Vec<ColdMem>,
 ) {
+    // With no direct windows, every word otherwise repeats the same cache spill,
+    // ABI call, reload and fault branch. Windowed/mixed spans retain their inline
+    // per-word path; this bridge changes no access ordering or callback count.
+    if regs.count_ones() >= 8 && funcs.windows.iter().all(Option::is_none) {
+        materialize_nzcv(ops);
+        spill_cache(ops);
+        dynasm!(ops ; .arch aarch64 ; mov x0, x19 ; mov x1, x20 ; mov W(T2), W(CURSOR));
+        load_const32(ops, 3, u32::from(regs));
+        load_const32(ops, 4, u32::from(store));
+        load_const64(ops, T16, funcs.list as u64);
+        dynasm!(ops ; .arch aarch64 ; blr x16 ; mov W(CURSOR), w0);
+        reload_cache(ops);
+        check_fault(ops, fault);
+        return;
+    }
     for index in 0..16u8 {
         if regs & (1 << index) == 0 {
             continue;
@@ -4046,6 +4339,7 @@ fn emit_lists_generic(
         add_sub_imm(ops, CURSOR, CURSOR, 4, false);
     }
 }
+
 fn emit_address(
     ops: &mut Asm,
     address: Address,
@@ -4338,7 +4632,7 @@ fn emit_chain_to(
 /// The A32 decoder spells every register operand as `Shifted { LSL #0 }` even when the source
 /// instruction has no shift, so `add r1, r2, r3` arrives as a shifted operand. Folding that back to
 /// `Reg` is exact (LSL #0 leaves the value and the carry alone) and it matters twice over: the
-/// specialised shapes below (`ALU_SELF_IMM`, `ALU_REG_REG`) key on `Value::Reg`, and the shifted
+/// specialised shapes below (`ALU_DST_HOME_IMM`, `ALU_REG_REG`) key on `Value::Reg`, and the shifted
 /// path loads its operand into a temporary up front and then loads it again in the generic tail.
 fn plain(value: Value) -> Value {
     match value {
@@ -4363,6 +4657,59 @@ fn emit_alu(
     let b = b.map(plain);
     let is_test = op.is_test();
     let logical = op.is_logical();
+    // A64 folds an immediate shift into arithmetic and non-flag-setting logical ops.
+    // Logical S operations still need ARM's shifter carry, unlike A64's logical NZCV.
+    if let (
+        Value::Reg(lhs),
+        Some(Value::Shifted {
+            reg,
+            shift,
+            by: Shifter::Imm(amount),
+        }),
+    ) = (a, b)
+        && amount < 32
+        && !(logical && (set_flags || is_test))
+        && matches!(
+            op,
+            AluOp::Add
+                | AluOp::Sub
+                | AluOp::Cmp
+                | AluOp::Cmn
+                | AluOp::And
+                | AluOp::Eor
+                | AluOp::Orr
+                | AluOp::Bic
+        )
+        && let Some(kind) = match shift {
+            ShiftType::Lsl => Some(0),
+            ShiftType::Lsr if amount != 0 => Some(1),
+            ShiftType::Asr if amount != 0 => Some(2),
+            ShiftType::Ror if amount != 0 && logical => Some(3),
+            _ => None,
+        }
+    {
+        let hn = cached_host(lhs).unwrap_or(T0);
+        let hm = cached_host(reg).unwrap_or(T1);
+        if hn == T0 {
+            ld_reg(ops, T0, lhs);
+        }
+        if hm == T1 {
+            ld_reg(ops, T1, reg);
+        }
+        let home = dst.and_then(cached_host);
+        let hd = if is_test { 31 } else { home.unwrap_or(T2) };
+        let word = enc_alu_reg(op, is_test || set_flags, hd, hn, hm).unwrap()
+            | (kind << 22)
+            | (u32::from(amount) << 10);
+        ops.push_u32(word);
+        if is_test || set_flags {
+            write_alu_flags(ops);
+        }
+        if let (Some(guest), false, None) = (dst, is_test, home) {
+            st_reg(ops, guest, T2);
+        }
+        return;
+    }
     // A shifted logical operand updates C from the shifter; compute that first, while the    // source register is still loaded. MOV/MVN carry the shift on the first operand, everything    // else on the second.
     let mut carry = Carry::Keep;
     let mut a_ready = false;
@@ -4381,10 +4728,8 @@ fn emit_alu(
         let operand = if is_a { a } else { b.unwrap() };
         match by {
             Shifter::Reg(rs) => {
-                // Register-controlled shifts go through the shared `shift_c` helper, which yields
-                // both the shifted value and the carry in one call. It has to run before the other
-                // operand is loaded, because the call clobbers the temporaries it uses as arguments.
-                emit_shift_bridge(
+                // Emit the shifted value and optional carry before the ALU result.
+                emit_register_shift(
                     ops,
                     slot,
                     if flags_from_shifter { Some(T17) } else { None },
@@ -4403,6 +4748,11 @@ fn emit_alu(
             }
             Shifter::Imm(amount) => {
                 emit_value(ops, slot, operand);
+                if is_a {
+                    a_ready = true;
+                } else {
+                    rhs_ready = true;
+                }
                 if !matches!(shift, ShiftType::Lsl if amount == 0) {
                     // The carry comes from the unshifted source, and RRX reads C out of CPSR,                    // so the value has to be materialised before any of that.
                     if flags_from_shifter {
@@ -4425,70 +4775,60 @@ fn emit_alu(
             _ => {}
         }
     }
-    // A/B control: with `ALU_LATE_LOAD` off the operand lands in `T0` before the specialised
-    // shapes look at it, so every fast-path hit leaves a dead `mov` behind (and the fast paths
-    // cannot fire at all when `a` is a cached register).
-    if !a_ready && !ALU_LATE_LOAD {
-        emit_value(ops, T0, a);
-        a_ready = true;
-    }
-    // `dst == a` with an immediate keeps `T0`/`T2` out of the picture entirely; see `ALU_SELF_IMM`.
-    // This is the shape of every loop counter and pointer bump. Both specialised shapes are tried
-    // *before* the operand load below, which is what makes them free rather than a wasted `mov`:
-    // `subs r0, r0, #1` used to emit `mov w0, w8` and then never read it.
-    if ALU_SELF_IMM
-        && !a_ready
-        && !rhs_ready
-        && !is_test
-        && matches!(op, AluOp::Add | AluOp::Sub)
-        && let (Some(dst_reg), Value::Reg(a_reg)) = (dst, a)
-        && dst_reg == a_reg
-        && let Some(Value::Imm(imm)) = b
-        && let Some(home) = cached_host(dst_reg)
-        && let Some(word) =
-            enc_add_sub_imm(false, matches!(op, AluOp::Sub), set_flags, home, home, imm)
-    {
-        dynasm!(ops ; .arch aarch64 ; .u32 word);
-        if set_flags {
-            // This shape *is* the ring (`subs r2, r2, #1`), so it has to go through the same
-            // laziness gate as every other setter: capturing here directly kept the three-instruction
-            // `mrs`/`lsr`/`bfi` on the hottest path while the rest of the block was already deferring.
-            write_alu_flags(ops);
-        }
-        return;
-    }
-    // `cmp rN, #imm` / `cmn rN, #imm` on a cached register: the generic path copies the register
-    // into `T0` and tests the copy, so one instruction becomes two and the branch behind it waits on
-    // the copy rather than on the value that was flagged. A64's immediate form takes the register
-    // directly with `wzr` as the destination: `cmp w8, #0`.
-    if ALU_TEST_IMM
-        && is_test
-        && !a_ready
-        && !rhs_ready
-        && matches!(op, AluOp::Cmp | AluOp::Cmn)
-        && let Value::Reg(a_reg) = a
-        && let Some(Value::Imm(imm)) = b
-        && let Some(home) = cached_host(a_reg)
-        && let Some(word) = enc_add_sub_imm(false, op == AluOp::Cmp, true, 31, home, imm)
-    {
-        dynasm!(ops ; .arch aarch64 ; .u32 word);
-        write_alu_flags(ops);
-        return;
-    }
-    // `mov Rd, #imm` — the shape of every return address and small constant — goes straight into
-    // the destination: the generic path materialises it into `T0`, moves it to `T2` and then moves
-    // it *again* into the cached register (three instructions for one constant).
+    // Carry has been consumed above; the value of a rotated immediate can now use
+    // the ordinary immediate encodings without discarding its logical-S carry.
+    let value_only = |v| match v {
+        Value::ImmC { value, .. } => Value::Imm(value),
+        other => other,
+    };
+    let a = value_only(a);
+    let b = b.map(value_only);
     if !a_ready
         && !rhs_ready
-        && !is_test
-        && op == AluOp::Mov
-        && let Value::Imm(imm) = a
+        && let (Value::Reg(src), Some(Value::Imm(mask))) = (a, b)
+        && matches!(
+            op,
+            AluOp::And | AluOp::Bic | AluOp::Orr | AluOp::Eor | AluOp::Tst | AluOp::Teq
+        )
+    {
+        let rn = cached_host(src).unwrap_or(T0);
+        let home = if is_test {
+            None
+        } else {
+            dst.and_then(cached_host)
+        };
+        let rd = home.unwrap_or(T2);
+        if let Some(word) = enc_logical_imm(op, rd, rn, mask) {
+            if rn == T0 {
+                ld_reg(ops, T0, src);
+            }
+            ops.push_u32(word);
+            if set_flags {
+                logical_flags(ops, rd, carry);
+            }
+            if let (Some(guest), false, None) = (dst, is_test, home) {
+                st_reg(ops, guest, T2);
+            }
+            return;
+        }
+    }
+    if !a_ready
+        && !rhs_ready
+        && matches!(op, AluOp::Mov | AluOp::Mvn)
+        && let Value::Reg(src) = a
     {
         let home = dst.and_then(cached_host);
         let rd = home.unwrap_or(T2);
-        load_const32(ops, rd, imm);
+        if op == AluOp::Mov {
+            ld_reg(ops, rd, src);
+        } else {
+            let rn = cached_host(src).unwrap_or(T0);
+            if rn == T0 {
+                ld_reg(ops, T0, src);
+            }
+            dynasm!(ops ; .arch aarch64 ; orn W(rd), wzr, W(rn));
+        }
         if set_flags {
-            // `MOVS`: N/Z come from the value, C is untouched.
             logical_flags(ops, rd, carry);
         }
         if let (Some(guest), None) = (dst, home) {
@@ -4496,25 +4836,108 @@ fn emit_alu(
         }
         return;
     }
-    // All three registers cached: one host instruction, written straight into the destination's
-    // home register (no `ldr`, no `str`). See `ALU_REG_REG`. Logical ops that set flags are left to
-    // the generic path because their carry handling (`logical_flags`) needs the result in `T2`.
+    // Read a cached source in place even when the destination is different or
+    // uncached. This also handles ImmC after its carry has been preserved above.
+    if ALU_DST_HOME_IMM
+        && !a_ready
+        && !rhs_ready
+        && matches!(op, AluOp::Add | AluOp::Sub | AluOp::Cmp | AluOp::Cmn)
+        && let (Value::Reg(src), Some(Value::Imm(imm))) = (a, b)
+        && let Some(rn) = cached_host(src)
+    {
+        let home = if is_test {
+            None
+        } else {
+            dst.and_then(cached_host)
+        };
+        let rd = if is_test { 31 } else { home.unwrap_or(T2) };
+        if let Some(word) = enc_add_sub_imm(
+            false,
+            matches!(op, AluOp::Sub | AluOp::Cmp),
+            is_test || set_flags,
+            rd,
+            rn,
+            imm,
+        ) {
+            ops.push_u32(word);
+            if is_test || set_flags {
+                write_alu_flags(ops);
+            }
+            if let (Some(guest), false, None) = (dst, is_test, home) {
+                st_reg(ops, guest, T2);
+            }
+            return;
+        }
+    }
+    // A/B control: with `ALU_LATE_LOAD` off the operand lands in `T0` before the specialised
+    // shapes look at it, so every fast-path hit leaves a dead `mov` behind (and the fast paths
+    // cannot fire at all when `a` is a cached register).
+    if !a_ready && !ALU_LATE_LOAD {
+        emit_value(ops, T0, a);
+        a_ready = true;
+    }
+    // `mov Rd, #imm` — the shape of every return address and small constant — goes straight into
+    // the destination: the generic path materialises it into `T0`, moves it to `T2` and then moves
+    // it *again* into the cached register (three instructions for one constant).
+    if !a_ready
+        && !rhs_ready
+        && !is_test
+        && matches!(op, AluOp::Mov | AluOp::Mvn)
+        && let Value::Imm(imm) = a
+    {
+        let home = dst.and_then(cached_host);
+        let rd = home.unwrap_or(T2);
+        load_const32(ops, rd, if op == AluOp::Mvn { !imm } else { imm });
+        if set_flags {
+            // MOVS/MVNS use the decoded shifter carry and preserve V.
+            logical_flags(ops, rd, carry);
+        }
+        if let (Some(guest), None) = (dst, home) {
+            st_reg(ops, guest, T2);
+        }
+        return;
+    }
+    // Use each cached operand directly, including mixed cached/uncached shapes.
+    // Logical setters merge N/Z and ARM shifter C separately; A64 ANDS would
+    // incorrectly clear C/V. Tests need a temporary result rather than WZR.
     if ALU_REG_REG
         && !a_ready
         && !rhs_ready
-        && !(logical && (set_flags || is_test))
         && let (Value::Reg(a_reg), Some(Value::Reg(b_reg))) = (a, b)
-        && let (Some(ha), Some(hb)) = (cached_host(a_reg), cached_host(b_reg))
-        && let Some(hd) = if is_test {
-            Some(31u8)
-        } else {
-            dst.and_then(cached_host)
-        }
-        && let Some(word) = enc_alu_reg(op, is_test || set_flags, hd, ha, hb)
+        && let Some(word) = enc_alu_reg(
+            op,
+            !logical && (is_test || set_flags),
+            if is_test {
+                if logical { T2 } else { 31 }
+            } else {
+                dst.and_then(cached_host).unwrap_or(T2)
+            },
+            cached_host(a_reg).unwrap_or(T0),
+            cached_host(b_reg).unwrap_or(T1),
+        )
     {
+        if cached_host(a_reg).is_none() {
+            ld_reg(ops, T0, a_reg);
+        }
+        if cached_host(b_reg).is_none() {
+            ld_reg(ops, T1, b_reg);
+        }
         dynasm!(ops ; .arch aarch64 ; .u32 word);
-        if is_test || set_flags {
+        if logical && set_flags {
+            logical_flags(
+                ops,
+                if is_test {
+                    T2
+                } else {
+                    dst.and_then(cached_host).unwrap_or(T2)
+                },
+                carry,
+            );
+        } else if !logical && (is_test || set_flags) {
             write_alu_flags(ops);
+        }
+        if let (Some(guest), false, None) = (dst, is_test, dst.and_then(cached_host)) {
+            st_reg(ops, guest, T2);
         }
         return;
     }
@@ -4581,11 +5004,12 @@ fn emit_alu(
  adds wzr, W(T0), W(T1));
                 write_alu_flags(ops);
             } else {
-                dynasm!(ops ;
- .arch aarch64 ;
- adds W(T2), W(T0), W(T1));
                 if set_flags {
+                    dynasm!(ops ; .arch aarch64 ; adds W(T2), W(T0), W(T1));
                     write_alu_flags(ops);
+                } else {
+                    // Lazy guest NZCV may still live in PSTATE.
+                    dynasm!(ops ; .arch aarch64 ; add W(T2), W(T0), W(T1));
                 }
             }
         }
@@ -4596,56 +5020,47 @@ fn emit_alu(
  subs wzr, W(T0), W(T1));
                 write_alu_flags(ops);
             } else {
-                dynasm!(ops ;
- .arch aarch64 ;
- subs W(T2), W(T0), W(T1));
                 if set_flags {
+                    dynasm!(ops ; .arch aarch64 ; subs W(T2), W(T0), W(T1));
                     write_alu_flags(ops);
+                } else {
+                    dynasm!(ops ; .arch aarch64 ; sub W(T2), W(T0), W(T1));
                 }
             }
         }
         AluOp::Rsb => {
-            dynasm!(ops ;
- .arch aarch64 ;
- subs W(T2), W(T1), W(T0));
             if set_flags {
+                dynasm!(ops ; .arch aarch64 ; subs W(T2), W(T1), W(T0));
                 write_alu_flags(ops);
+            } else {
+                dynasm!(ops ; .arch aarch64 ; sub W(T2), W(T1), W(T0));
             }
         }
         AluOp::Adc => {
             sync_pstate(ops, false);
-            dynasm!(ops ;
- .arch aarch64 ;
- adc W(T2), W(T0), W(T1));
             if set_flags {
-                dynasm!(ops ;
- .arch aarch64 ;
- adcs wzr, W(T0), W(T1));
+                dynasm!(ops ; .arch aarch64 ; adcs W(T2), W(T0), W(T1));
                 write_alu_flags(ops);
+            } else {
+                dynasm!(ops ; .arch aarch64 ; adc W(T2), W(T0), W(T1));
             }
         }
         AluOp::Sbc => {
             sync_pstate(ops, false);
-            dynasm!(ops ;
- .arch aarch64 ;
- sbc W(T2), W(T0), W(T1));
             if set_flags {
-                dynasm!(ops ;
- .arch aarch64 ;
- sbcs wzr, W(T0), W(T1));
+                dynasm!(ops ; .arch aarch64 ; sbcs W(T2), W(T0), W(T1));
                 write_alu_flags(ops);
+            } else {
+                dynasm!(ops ; .arch aarch64 ; sbc W(T2), W(T0), W(T1));
             }
         }
         AluOp::Rsc => {
             sync_pstate(ops, false);
-            dynasm!(ops ;
- .arch aarch64 ;
- sbc W(T2), W(T1), W(T0));
             if set_flags {
-                dynasm!(ops ;
- .arch aarch64 ;
- sbcs wzr, W(T1), W(T0));
+                dynasm!(ops ; .arch aarch64 ; sbcs W(T2), W(T1), W(T0));
                 write_alu_flags(ops);
+            } else {
+                dynasm!(ops ; .arch aarch64 ; sbc W(T2), W(T1), W(T0));
             }
         }
     }
@@ -4664,6 +5079,7 @@ fn emit_alu(
         st_reg(ops, dst, T2);
     }
 }
+
 fn branch_cond(ops: &mut Asm, cond: u32, label: dynasmrt::DynamicLabel) {
     match cond {
         0 => dynasm!(ops ;

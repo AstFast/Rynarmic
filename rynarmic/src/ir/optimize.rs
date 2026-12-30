@@ -408,22 +408,20 @@ fn optimize_inner(ops: &mut Vec<IrOp>, op_pc: Option<&mut Vec<u32>>, do_prop: bo
     }
 
     if dead.iter().any(|d| *d) {
-        let mut rebuilt = Vec::with_capacity(ops.len());
-        // `op_pc` is rebuilt in the same pass, so a surviving operation keeps the address of the
-        // instruction that produced it. A caller with no address table passes `None`.
-        let mut rebuilt_pc: Option<Vec<u32>> =
-            op_pc.as_deref().map(|pcs| Vec::with_capacity(pcs.len()));
-        for (index, op) in ops.drain(..).enumerate() {
-            if !dead[index] {
-                rebuilt.push(op);
-                if let (Some(src), Some(out)) = (op_pc.as_deref(), rebuilt_pc.as_mut()) {
-                    out.push(src[index]);
-                }
-            }
-        }
-        *ops = rebuilt;
-        if let (Some(target), Some(out)) = (op_pc, rebuilt_pc) {
-            *target = out;
+        // Compact both vectors in place, preserving the operation-to-PC mapping and capacity.
+        let mut index = 0;
+        ops.retain(|_| {
+            let keep = !dead[index];
+            index += 1;
+            keep
+        });
+        if let Some(pcs) = op_pc {
+            let mut index = 0;
+            pcs.retain(|_| {
+                let keep = !dead[index];
+                index += 1;
+                keep
+            });
         }
     }
 }
@@ -432,6 +430,22 @@ fn optimize_inner(ops: &mut Vec<IrOp>, op_pc: Option<&mut Vec<u32>>, do_prop: bo
 mod tests {
     use super::*;
     use crate::ir::MemSize;
+
+    #[test]
+    fn compaction_preserves_surviving_instruction_addresses() {
+        let mov = |dst, value| IrOp::Alu {
+            op: AluOp::Mov,
+            dst: Some(dst),
+            a: Value::Imm(value),
+            b: None,
+            set_flags: false,
+        };
+        let mut ops = vec![mov(0, 1), mov(1, 2), mov(0, 3), mov(2, 4), mov(1, 5)];
+        let mut pcs = vec![0x1000, 0x1004, 0x1008, 0x100C, 0x1010];
+        optimize_inner(&mut ops, Some(&mut pcs), false, true);
+        assert_eq!(pcs, [0x1008, 0x100C, 0x1010]);
+        assert_eq!(ops, [mov(0, 3), mov(2, 4), mov(1, 5)]);
+    }
 
     fn writes_of(op: &IrOp) -> Vec<u8> {
         let mut out = [0u8; MAX_WRITES];

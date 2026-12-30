@@ -323,6 +323,18 @@ impl ExchangeSlot {
 /// so `compile` first asks the arena for a position and then constructs it with that address.
 type Asm = VecAssembler<X64Relocation>;
 
+#[cfg(feature = "cache-profile")]
+std::thread_local! {
+    static LAST_EMIT_PROFILE: std::cell::Cell<Option<super::NativeEmitProfile>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(feature = "cache-profile")]
+pub fn last_emit_profile() -> Option<super::NativeEmitProfile> {
+    LAST_EMIT_PROFILE.with(std::cell::Cell::get)
+}
+
 /// One compiled block.
 pub struct JitBlock {
     /// The machine-code length in bytes. The code itself belongs to `CodeArena`; the block records only its length.
@@ -642,6 +654,8 @@ fn compile_parts<M: Memory>(
     kind: TraceKind,
     dispatch: Option<(u8, &[X64DispatchTarget])>,
 ) -> Option<JitBlock> {
+    #[cfg(feature = "cache-profile")]
+    let started = std::time::Instant::now();
     let block = *blocks.first()?;
     if blocks.iter().any(|part| !part.ops.iter().all(is_supported)) {
         if jit_log() {
@@ -661,13 +675,37 @@ fn compile_parts<M: Memory>(
 
     // Ask for the address first, assemble second: in-block labels resolve against the final load address.
     let base = arena.next_address();
-    let mut ops = Asm::new(base);
+    // Small blocks otherwise grow the byte buffer repeatedly (8, 16, 32, ... bytes).
+    // This is an estimate, not a code-size limit: larger emissions still grow normally.
+    let ir_ops = blocks
+        .iter()
+        .fold(0usize, |n, part| n.saturating_add(part.ops.len()));
+    let code_capacity = ir_ops
+        .saturating_mul(48)
+        .saturating_add(192)
+        .clamp(256, 8192);
+    let mut ops = Asm::new_with_capacity(base, code_capacity, 0, 0, 4, 0, 8);
     let epilogue = ops.new_dynamic_label();
     let fallthrough = ops.new_dynamic_label();
     let body = ops.new_dynamic_label();
     // The single exit for access faults: every callback access in the block `jne`s here
     let fault = ops.new_dynamic_label();
-    let mut slots: Vec<Box<LinkSlot>> = Vec::new();
+    // Reserve static exits without growing and then shrinking their pointer vector. Self-links
+    // are emitted as direct jumps and need no heap slot.
+    let slot_capacity = if blocks.len() == 1 {
+        match block.ops.last() {
+            Some(IrOp::Jump {
+                target: Value::Imm(pc),
+            }) => usize::from(*pc != block.start_pc),
+            Some(IrOp::BranchConditional { target, .. }) => {
+                1 + usize::from(matches!(target, Value::Imm(pc) if *pc != block.start_pc))
+            }
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let mut slots: Vec<Box<LinkSlot>> = Vec::with_capacity(slot_capacity);
     let mut memory_slows: Vec<MemorySlow> = Vec::new();
     let last = *blocks.last()?;
     // Only the final part can end in an exchange in a fallthrough trace; intermediate parts end in branches.
@@ -677,6 +715,8 @@ fn compile_parts<M: Memory>(
     // A block that does not access memory neither saves `MEM` nor makes room for a callback's shadow space —
     // and that prologue and epilogue is where a small loop's block overhead mostly sits.
     let needs_memory = blocks.iter().any(|part| uses_memory(part));
+    #[cfg(feature = "cache-profile")]
+    let prepared = std::time::Instant::now();
 
     // ---- Prologue: save the callee-saved registers we clobber, load state (/memory), CPSR and the budget ----
     dynasm!(ops
@@ -1305,11 +1345,17 @@ fn compile_parts<M: Memory>(
         dynasm!(ops ; jmp => slow.continuation);
     }
 
+    #[cfg(feature = "cache-profile")]
+    let assembled = std::time::Instant::now();
     let code = ops.finalize().ok()?;
+    #[cfg(feature = "cache-profile")]
+    let finalized = std::time::Instant::now();
     let len = code.len();
     // Land at the position just requested from the arena (`next_address` and `commit` must agree on the address,
     // or every absolute address resolved from an in-block label is wrong).
     let placed = arena.commit(&code)?;
+    #[cfg(feature = "cache-profile")]
+    let committed = std::time::Instant::now();
     debug_assert_eq!(
         placed, base,
         "the arena placed the block at a different address than the one requested before assembling"
@@ -1358,9 +1404,27 @@ fn compile_parts<M: Memory>(
         slot.stub = epilogue_addr;
         slot.target.store(epilogue_addr, Ordering::Relaxed);
     }
+    let slots = slots.into_boxed_slice();
+    #[cfg(feature = "cache-profile")]
+    {
+        drop(code);
+        let finished = std::time::Instant::now();
+        LAST_EMIT_PROFILE.with(|slot| {
+            slot.set(Some(super::NativeEmitProfile {
+                guest_pc: block.start_pc,
+                code_bytes: len,
+                setup: prepared - started,
+                instructions: assembled - prepared,
+                finalize: finalized - assembled,
+                commit: committed - finalized,
+                finish: finished - committed,
+                total: finished - started,
+            }))
+        });
+    }
     Some(JitBlock {
         len,
-        _slots: slots.into_boxed_slice(),
+        _slots: slots,
         entry,
         body: (base + body_off) as *const u8,
         start_pc: block.start_pc,

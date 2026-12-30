@@ -211,16 +211,26 @@ pub unsafe extern "C" fn ryn_load(
     if data.is_null() || len == 0 {
         return 0;
     }
-    let start = address;
-    let end = address.saturating_add(len);
-    let from = start.max(core.base);
-    let to = end.min(core.base.saturating_add(core.size));
+    let start = u64::from(address);
+    let end = start + u64::from(len);
+    let from = start.max(u64::from(core.base));
+    let to = end.min(u64::from(core.base) + u64::from(core.size));
     if to <= from {
         return 0;
     }
     let count = (to - from) as usize;
-    let bytes = unsafe { std::slice::from_raw_parts(data.add((from - start) as usize), count) };
-    core.cpu.memory.write_bytes(from, bytes);
+    // `copy` also supports a source inside the guest buffer returned by memory_ptr.
+    unsafe {
+        std::ptr::copy(
+            data.add((from - start) as usize),
+            core.cpu
+                .memory
+                .as_mut_slice()
+                .as_mut_ptr()
+                .add((from - u64::from(core.base)) as usize),
+            count,
+        );
+    }
     count as u32
 }
 
@@ -238,19 +248,31 @@ pub unsafe extern "C" fn ryn_read(handle: *mut Core, address: u32, data: *mut u8
     if data.is_null() || len == 0 {
         return 0;
     }
-    let end = core.base.saturating_add(core.size);
-    let mut accepted = 0;
-    for i in 0..len {
-        let addr = address.wrapping_add(i);
-        let byte = if addr >= core.base && addr < end {
-            accepted += 1;
-            core.cpu.memory.read_u8(addr)
-        } else {
-            0
-        };
-        unsafe { *data.add(i as usize) = byte };
+    let start = u64::from(address);
+    let end = start + u64::from(len);
+    let from = start.max(u64::from(core.base));
+    let to = end.min(u64::from(core.base) + u64::from(core.size));
+    if to <= from {
+        unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+        return 0;
     }
-    accepted
+    let prefix = (from - start) as usize;
+    let count = (to - from) as usize;
+    // Copy before zero-filling so an overlapping destination cannot erase the source.
+    unsafe {
+        std::ptr::copy(
+            core.cpu
+                .memory
+                .as_slice()
+                .as_ptr()
+                .add((from - u64::from(core.base)) as usize),
+            data.add(prefix),
+            count,
+        );
+        std::ptr::write_bytes(data, 0, prefix);
+        std::ptr::write_bytes(data.add(prefix + count), 0, len as usize - prefix - count);
+    }
+    count as u32
 }
 
 /// Runs at most `max_instructions` guest instructions (block granularity, like `run_cached`).
